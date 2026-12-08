@@ -21,6 +21,8 @@ import { OrcaLocal } from '../dist/channels/orca-local.js';
 import { checkMockDatabase, fetchSnapshot, issues, laneResult, loadApprovedKnowledge, patrol, patrolLoop, runLane } from '../dist/prechecks/patrol-target.js';
 import { insertDraft, listRules, reviewRule } from '../dist/control-plane/memory-rules.js';
 import { dream, runDream, runDueDream } from '../dist/prechecks/nightly-dreaming.js';
+import { PACKAGE_ROOT } from '../dist/control-plane/env.js';
+import { checkRepo, validateCommitMessage } from '../dist/tools/check-repo.js';
 import { guardPath } from '../dist/tools/build-lane-guard.js';
 import { edit } from '../dist/tools/toml-edit.js';
 const token='fixture-only-'.repeat(4);
@@ -3804,4 +3806,80 @@ test('研发预演使用环境配置中的 Orca 二进制、环境与返修上�
   assert.ok(dry.commands.every(command=>command.args[3]==='fixture-env' && command.executable===f.env.HUB_ORCA_BIN));
   const status=f.json('dev-status','--json');
   assert.equal(status[0].rework_limit,4);
+});
+
+test('提交信息格式校验日期、TYPE 和中文描述', () => {
+  assert.deepEqual(validateCommitMessage('# Git 注释\r\n\r\n[2024-02-29][FEAT] 增加仓库检查\r\n\r\n正文'), []);
+  for (const message of [
+    '[2026-02-30][FIX] 修复日期',
+    '[2026-13-01][FIX] 修复月份',
+    '[2026-12-08][WIP] 修改脚本',
+    '[2026-12-08][DOCS] Update docs',
+    '[2026-12-08][TEST] ',
+    '[2026-12-08][CHORE]  更新命令',
+    '[2026-12-08][CHORE] 更新命令 ',
+  ]) assert.notEqual(validateCommitMessage(message).length, 0, message);
+});
+
+test('仓库静态检查通过当前仓库', () => {
+  assert.deepEqual(checkRepo(PACKAGE_ROOT), []);
+});
+
+test('仓库静态检查按规则编号报告违规', async t => {
+  const scratch = join(PACKAGE_ROOT, '.scratch');
+  mkdirSync(scratch, { recursive: true });
+  const ignores = ['.env*', '*.sqlite*', '*.dpapi', '*.log', '*.jsonl', '/.scratch/', '/runtime/*'].join('\n');
+  const cases: [string, string, string[]][] = [
+    ['src/unknown.ts', 'const setting = "HUB_UNKNOWN_FLAG";',
+      ['E1a src/unknown.ts：HUB_UNKNOWN_FLAG 未在 .env.example 中声明']],
+    ['src/control-plane/bad.ts', 'const root = process.env.HUB_ROOT;',
+      ['E1b src/control-plane/bad.ts：直接读取 process.env 中的 HUB_ 配置']],
+    ['scripts/read-env.ps1', 'Get-Content -LiteralPath .env',
+      ['E1c scripts/read-env.ps1：直接读取 .env，须使用 print-env 或 show-routing']],
+    ['.env', 'HUB_ROOT=.', ['E2a 禁止跟踪敏感或运行态文件：.env']],
+    ['config/sample.txt', 'ghp_' + 'A'.repeat(20), ['E2b config/sample.txt：发现私钥头或明文令牌']],
+    ['.gitignore', ignores.replace('.env*\n', ''), ['E2c .gitignore 缺少忽略规则：.env*']],
+    ['lib/extra.ts', 'export {};', ['E3a lib/extra.ts：顶层目录不在白名单中']],
+    ['README.md', '[x](docs/missing.md)', ['E3b README.md：链接目标不存在或超出仓库范围：docs/missing.md']],
+    ['README.md', '[x](../)', ['E3b README.md：链接目标不存在或超出仓库范围：../']],
+    ['README.md', '````md\n```\n[x](missing.md)\n````\n~~~\n[x](missing.md)\n~~~\n[x](.env.example#settings)', []],
+    ['AGENTS.md', '规'.repeat(600), ['E3c AGENTS.md：超过精简字节上限（>1500 bytes）']],
+  ];
+  for (const [file, content, expected] of cases) {
+    await t.test(expected[0] ?? '忽略围栏代码块内的链接并允许有效锚点链接', st => {
+      const root = mkdtempSync(join(scratch, 'repo-check-'));
+      st.after(() => {
+        assert.ok(resolve(root).startsWith(resolve(scratch) + sep + 'repo-check-'));
+        rmSync(root, { recursive: true, force: true });
+      });
+      writeFileSync(join(root, '.env.example'), 'export HUB_ROOT="."\n');
+      writeFileSync(join(root, '.gitignore'), ignores);
+      const path = join(root, file);
+      mkdirSync(resolve(path, '..'), { recursive: true });
+      writeFileSync(path, content);
+      assert.deepEqual(checkRepo(root), expected);
+    });
+  }
+});
+
+test('仓库静态检查使用 Git 索引并跳过工作区已删除的文件', t => {
+  const scratch = join(PACKAGE_ROOT, '.scratch');
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'repo-check-git-'));
+  t.after(() => {
+    assert.ok(resolve(root).startsWith(resolve(scratch) + sep + 'repo-check-git-'));
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeFileSync(join(root, '.env.example'), 'HUB_ROOT=.\n');
+  copyFileSync(join(PACKAGE_ROOT, '.gitignore'), join(root, '.gitignore'));
+  mkdirSync(join(root, 'runtime'));
+  const database = join(root, 'runtime/state.sqlite');
+  writeFileSync(database, '');
+  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  passed(git('init'));
+  assert.deepEqual(checkRepo(root), []);
+  passed(git('add', '-f', '--', 'runtime/state.sqlite'));
+  assert.deepEqual(checkRepo(root), ['E2a 禁止跟踪敏感或运行态文件：runtime/state.sqlite']);
+  rmSync(database);
+  assert.deepEqual(checkRepo(root), []);
 });

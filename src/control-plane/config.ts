@@ -74,12 +74,13 @@ function commandArgs(value: string | string[]) {
     throw Error('HUB_PATROL_COMMAND 需要可执行文件路径或 JSON 参数数组');
   return args as string[];
 }
-type HubFile = Partial<Omit<Config,'cred_proxy'|'patrol'|'dreaming'|'orca_serve'|'dev_flow'>> & {
+type HubFile = Partial<Omit<Config,'cred_proxy'|'patrol'|'dreaming'|'orca_serve'|'dev_flow'|'outbox'>> & {
   cred_proxy?: Partial<Omit<ProxySettings,'ssh'>> & {ssh?: Partial<ProxySettings['ssh']>};
   patrol?: Partial<Config['patrol']>;
   dreaming?: Partial<Config['dreaming']>;
   orca_serve?: Partial<OrcaServe>;
   dev_flow?: Partial<Config['dev_flow']>;
+  outbox?: Partial<Config['outbox']>;
 };
 export function config(path?: string): Config {
   const env = loadConfigEnv(path);

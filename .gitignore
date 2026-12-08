@@ -36,8 +36,8 @@ known_hosts*
 auth.json
 credentials.json
 /memory/*/*
-!/memory/tasks/README.md
-!/memory/user-notes/README.md
+!/memory/tasks/.gitkeep
+!/memory/user-notes/.gitkeep
 !/memory/inbox/.gitkeep
 !/memory/dreaming-drafts/.gitkeep
 *.sqlite3*
