@@ -1,6 +1,7 @@
 # guchen-hub
 
 - 分工：总协调制定方案、权衡取舍并验收；Worker 仅按派单执行取证、编码、验证或只读审查，不代出方案。
+- 路由：派单模型与强度以 `config/model-routing.json`（`npm run cli -- resolve-role <角色>` / `set-mode <模式>`）为准，勿手写覆盖。
 - 边界：业务代码在独立 Git 仓库交付；生产部署、权限变更与远程推送均须取得明确授权。
 - 安全：禁止读取、打印或提交 `.env`、密钥与原始生产日志；保留无关本地改动。
 - 提交：格式 `[YYYY-MM-DD][TYPE] 中文描述`（`FEAT|FIX|DOCS|REFACTOR|TEST|PERF|STYLE|CHORE`）。
