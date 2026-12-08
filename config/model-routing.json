@@ -1,0 +1,172 @@
+{
+  "active_mode": "normal",
+  "lanes": {
+    "foreground": {
+      "agent": "codex",
+      "effort": {
+        "default": "high",
+        "small": "medium"
+      },
+      "max_concurrency": 3,
+      "codex_home": "runtime/codex-home-foreground",
+      "provider_name": "guchen_hub_fg",
+      "wire_api": "responses"
+    },
+    "background": {
+      "agent": "codex",
+      "effort": {
+        "default": "high"
+      },
+      "max_concurrency": 1,
+      "read_only": true,
+      "codex_home": "runtime/codex-home-background",
+      "provider_name": "guchen_hub_bg",
+      "wire_api": "responses"
+    },
+    "agy": {
+      "agent": "agy",
+      "model_provider": "gemini",
+      "gemini_home": "runtime/gemini-home"
+    }
+  },
+  "modes": {
+    "normal": {
+      "label": "常规模式",
+      "roles": {
+        "research": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "background": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "implement": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": {
+            "default": "high",
+            "small": "medium"
+          },
+          "lane": "foreground"
+        },
+        "review": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra",
+          "effort": "xhigh",
+          "lane": "foreground",
+          "read_only": true
+        }
+      },
+      "lanes": {
+        "foreground": {
+          "model": "gpt-6.2-sol"
+        },
+        "background": {
+          "model": "gpt-6.2-sol"
+        },
+        "agy": {
+          "model": "Gemini 4 Neon (High)"
+        }
+      }
+    },
+    "sprint": {
+      "label": "速蹬模式",
+      "roles": {
+        "research": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra-fast",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "background": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra-fast",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "implement": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra-fast",
+          "effort": {
+            "default": "high",
+            "small": "medium"
+          },
+          "lane": "foreground"
+        },
+        "review": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra-fast",
+          "effort": "xhigh",
+          "lane": "foreground",
+          "read_only": true
+        }
+      },
+      "lanes": {
+        "foreground": {
+          "model": "gpt-6.2-astra-fast"
+        },
+        "background": {
+          "model": "gpt-6.2-astra-fast"
+        },
+        "agy": {
+          "model": "Gemini 4 Neon (High)"
+        }
+      }
+    },
+    "opus5.5": {
+      "label": "Opus 5.5 模式",
+      "roles": {
+        "research": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "background": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "background",
+          "read_only": true
+        },
+        "implement": {
+          "agent": "antigravity",
+          "model": "claude-opus-5-5",
+          "effort": {
+            "default": "high",
+            "small": "medium"
+          },
+          "lane": "agy"
+        },
+        "review": {
+          "agent": "codex",
+          "model": "gpt-6.2-astra",
+          "effort": "xhigh",
+          "lane": "foreground",
+          "read_only": true
+        }
+      },
+      "lanes": {
+        "foreground": {
+          "model": "gpt-6.2-sol"
+        },
+        "background": {
+          "model": "gpt-6.2-sol"
+        },
+        "agy": {
+          "model": "Gemini 4 Neon (High)"
+        }
+      }
+    }
+  }
+}

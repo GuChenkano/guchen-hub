@@ -1,0 +1,26 @@
+{
+  "name": "guchen-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && node dist/tools/build-lane-guard.js",
+    "test": "node --test tests/guchen-hub.test.ts",
+    "cli": "node dist/control-plane/cli.js",
+    "hub": "node dist/control-plane/daemon.js",
+    "proxy": "node dist/cred-proxy/server.js",
+    "patrol": "node dist/prechecks/patrol-target.js",
+    "dreaming": "node dist/prechecks/nightly-dreaming.js"
+  },
+  "dependencies": {
+    "smol-toml": "^1.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3"
+  }
+}

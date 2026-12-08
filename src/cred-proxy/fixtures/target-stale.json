@@ -1,0 +1,25 @@
+{
+  "containers": [
+    {
+      "name": "app_web",
+      "state": "running",
+      "health": "healthy",
+      "restart_count": 0,
+      "sampled_at": "2000-01-01T00:00:00Z"
+    },
+    {
+      "name": "app_worker_a",
+      "state": "running",
+      "health": "healthy",
+      "restart_count": 0,
+      "sampled_at": "2000-01-01T00:00:00Z"
+    },
+    {
+      "name": "app_worker_b",
+      "state": "running",
+      "health": null,
+      "restart_count": 0,
+      "sampled_at": "2000-01-01T00:00:00Z"
+    }
+  ]
+}
