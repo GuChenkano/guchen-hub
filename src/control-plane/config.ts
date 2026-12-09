@@ -258,17 +258,40 @@ export function laneRouting(c: Config, lane?: string) {
       agy && (!agy.gemini_home || agy.model_provider !== 'gemini')) throw Error('agy 隔离路由无效');
   return route;
 }
-export function resolveRole(c: Config, roleName: string, size: 'default' | 'small' = 'default') {
+export type TaskDomain = 'auto' | 'backend' | 'frontend';
+export const taskDomains: readonly TaskDomain[] = ['auto', 'backend', 'frontend'];
+const frontendSignal = /(?:^|[\s/\\`'":(])(?:frontend\/|static\/[^/\s]+\/.*\.(?:css|js|ts|tsx|jsx)|templates\/.*\.html|\S+\.(?:tsx|jsx|vue|css|scss|less|sass|html)\b)|\b(?:react|vue|vite|tailwind|playwright|css|tsx|jsx|ui|ux|sticky|viewport|frontend)\b|前端|界面|页面|样式|按钮|窗格|弹窗|布局|吸顶|冻结|滚动|看板|表格列|组件/i;
+
+export function isFrontendTaskText(text: string): boolean {
+  return frontendSignal.test(text);
+}
+
+export function resolveRole(
+  c: Config,
+  roleName: string,
+  size: 'default' | 'small' = 'default',
+  options?: { domain?: TaskDomain | undefined; text?: string | undefined }
+) {
   const {active_mode,modes,lanes,roles} = routing(c);
-  if (!Object.hasOwn(roles,roleName)) throw Error('未知编排角色：'+roleName);
   if (size !== 'default' && size !== 'small') throw Error('未知任务规模：'+size);
-  const role = roles[roleName]!;
+  const domain = options?.domain;
+  if (domain !== undefined && !taskDomains.includes(domain)) throw Error('未知任务领域：'+domain);
+  let targetRole = roleName;
+  let fallbackFrom: string | undefined;
+  if (roleName === 'implement' && (domain === 'frontend' || (domain === 'auto' && isFrontendTaskText(options?.text ?? '')))) {
+    const frontendRole = roles.frontend;
+    if (frontendRole && lanes[frontendRole.lane]?.enabled !== false) targetRole = 'frontend';
+    else fallbackFrom = 'frontend';
+  }
+  if (!Object.hasOwn(roles,targetRole)) throw Error('未知编排角色：'+targetRole);
+  const role = roles[targetRole]!;
   const effort = typeof role.effort === 'string' ? role.effort : (role.effort[size] ?? role.effort.default)!;
   const lane = lanes[role.lane]!;
   if (lane.enabled === false) throw Error('泳道已禁用：'+role.lane);
   return {
-    active_mode,label:modes[active_mode]!.label,role:roleName,agent:role.agent,model:role.model,effort,lane:role.lane,
+    active_mode,label:modes[active_mode]!.label,role:targetRole,agent:role.agent,model:role.model,effort,lane:role.lane,
     ...(role.lane === 'agy' ? {agy_auth_mode:c.agy_auth_mode} : {}),
+    ...(fallbackFrom ? {fallback_from:fallbackFrom} : {}),
     max_concurrency:lane.max_concurrency ?? 0,read_only:role.read_only === true || lane.read_only === true
   };
 }

@@ -3844,6 +3844,8 @@ test('仓库静态检查按规则编号报告违规', async t => {
     ['README.md', '[x](../)', ['E3b README.md：链接目标不存在或超出仓库范围：../']],
     ['README.md', '````md\n```\n[x](missing.md)\n````\n~~~\n[x](missing.md)\n~~~\n[x](.env.example#settings)', []],
     ['AGENTS.md', '规'.repeat(600), ['E3c AGENTS.md：超过精简字节上限（>1500 bytes）']],
+    ['config/model-routing.json', JSON.stringify({ active_mode: 'normal', modes: { normal: { label: '常规模式', roles: { implement: { agent: 'codex', model: 'gpt-6.2-sol', lane: 'foreground' } } } } }),
+      ['E5 config/model-routing.json：modes.normal.roles.frontend 必须指向 antigravity / claude-opus-5-5 (lane: agy)']],
   ];
   for (const [file, content, expected] of cases) {
     await t.test(expected[0] ?? '忽略围栏代码块内的链接并允许有效锚点链接', st => {
@@ -3882,4 +3884,60 @@ test('仓库静态检查使用 Git 索引并跳过工作区已删除的文件', 
   assert.deepEqual(checkRepo(root), ['E2a 禁止跟踪敏感或运行态文件：runtime/state.sqlite']);
   rmSync(database);
   assert.deepEqual(checkRepo(root), []);
+});
+
+test('常规模式下前端修改自动优先路由至 Opus 5.5 且支持回退与显式覆盖', t => {
+  const f = devRig(t);
+  assert.equal(f.json('show-routing').active_mode, 'normal');
+
+  for (const [size, effort] of [['default', 'high'], ['small', 'medium']]) {
+    const direct = f.json('resolve-role', 'frontend', '--size', size!);
+    assert.deepEqual([direct.active_mode, direct.role, direct.agent, direct.model, direct.effort, direct.lane],
+      ['normal', 'frontend', 'antigravity', 'claude-opus-5-5', effort, 'agy']);
+    const explicit = f.json('resolve-role', 'implement', '--size', size!, '--domain', 'frontend');
+    assert.deepEqual([explicit.role, explicit.agent, explicit.model, explicit.effort, explicit.lane],
+      ['frontend', 'antigravity', 'claude-opus-5-5', effort, 'agy']);
+  }
+
+  const autoFrontend = f.json('resolve-role', 'implement', '--domain', 'auto', '--text', '修改 frontend/targets/src/TargetsPage.tsx 吸顶样式');
+  assert.deepEqual([autoFrontend.role, autoFrontend.agent, autoFrontend.model, autoFrontend.lane],
+    ['frontend', 'antigravity', 'claude-opus-5-5', 'agy']);
+  const autoBackend = f.json('resolve-role', 'implement', '--domain', 'auto', '--text', '修复 SQLite Outbox 重试事务');
+  assert.deepEqual([autoBackend.role, autoBackend.agent, autoBackend.model, autoBackend.lane],
+    ['implement', 'codex', 'gpt-6.2-sol', 'foreground']);
+  const forcedBackend = f.json('resolve-role', 'implement', '--domain', 'backend', '--text', '修改前端界面按钮');
+  assert.deepEqual([forcedBackend.role, forcedBackend.agent, forcedBackend.model],
+    ['implement', 'codex', 'gpt-6.2-sol']);
+
+  // dev-flow 在常规模式下自动把前端工单的 implement / rework 路由至 Opus 5.5，review 仍走 Codex
+  const wf = f.json('dev-create', '--title', '今日目标界面冻结快捷设置工时按钮', '--repo', f.repo, '--skip-research');
+  const preview = f.json('dev-dispatch', wf.id, '--step', 'implement', '--dry-run');
+  assert.equal(preview.route.role, 'frontend');
+  const workerArgs = preview.commands.at(-1).args as string[];
+  assert.deepEqual(workerArgs.slice(workerArgs.indexOf('--agent'), workerArgs.indexOf('--retry-request')),
+    ['--agent', 'antigravity', '--model', 'claude-opus-5-5', '--effort', 'high']);
+
+  const overrideBackend = f.json('dev-dispatch', wf.id, '--step', 'implement', '--domain', 'backend', '--dry-run');
+  assert.equal(overrideBackend.route.role, 'implement');
+  assert.equal(overrideBackend.route.model, 'gpt-6.2-sol');
+
+  const impl = f.start('implement', wf.id);
+  assert.deepEqual([impl.agent, impl.model, impl.effort], ['antigravity', 'claude-opus-5-5', 'high']);
+  const sha = f.candidate();
+  f.settle(impl.dispatch_id, '--commit', sha);
+  const rev = f.start('review', wf.id);
+  assert.deepEqual([rev.agent, rev.model, rev.effort, rev.read_only], ['codex', 'gpt-6.2-astra', 'xhigh', true]);
+  f.settle(rev.dispatch_id, '--verdict', 'rejected', '--summary', '样式返修');
+  const reworkPreview = f.json('dev-dispatch', wf.id, '--step', 'rework', '--size', 'small', '--dry-run');
+  assert.deepEqual([reworkPreview.route.role, reworkPreview.route.agent, reworkPreview.route.model, reworkPreview.route.effort],
+    ['frontend', 'antigravity', 'claude-opus-5-5', 'medium']);
+
+  // 当 agy 泳道显式禁用时，前端优先路由优雅回退至 implement 并标明 fallback_from
+  const routingFile = join(f.root, 'config/model-routing.json');
+  const rawRouting = JSON.parse(readFileSync(routingFile, 'utf8'));
+  rawRouting.lanes.agy.enabled = false;
+  writeFileSync(routingFile, JSON.stringify(rawRouting, null, 2) + '\n');
+  const fallback = f.json('resolve-role', 'implement', '--domain', 'frontend');
+  assert.deepEqual([fallback.role, fallback.agent, fallback.model, fallback.fallback_from],
+    ['implement', 'codex', 'gpt-6.2-sol', 'frontend']);
 });
