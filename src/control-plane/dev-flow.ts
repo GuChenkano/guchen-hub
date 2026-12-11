@@ -5,7 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { DatabaseSync } from 'node:sqlite';
 import { createChannelRegistry } from '../channels/base.js';
-import { cleanEnv, config, resolveRole, routing, type Config, type ReadOnlyEnforcement, type TaskDomain } from './config.js';
+import { cleanEnv, config, resolveRole, routing, type Config, type ReadOnlyEnforcement } from './config.js';
 import { transaction } from './db.js';
 import { acquireProcessLock, ProcessLockBusyError, withProcessLock } from './process-lock.js';
 import { guardPath } from '../tools/build-lane-guard.js';
@@ -51,7 +51,7 @@ interface CreateOptions {
   exemptReview?: boolean | undefined; requireVerify?: boolean | undefined;
 }
 interface DispatchOptions {
-  step: WorkerStep; spec?: string | undefined; size?: 'default' | 'small'; domain?: TaskDomain | undefined; worktree?: string | undefined;
+  step: WorkerStep; spec?: string | undefined; size?: 'default' | 'small'; worktree?: string | undefined;
   on?: string | undefined; repoSelector?: string | undefined; dryRun?: boolean | undefined;
 }
 interface SettleOptions {
@@ -433,10 +433,7 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
     const environment = orcaEnvironment(c, w, latestDispatch(db,id));
     const depends = dependency(db, c, w, step);
     if (step === 'rework' && w.rework_count >= c.dev_flow.max_rework) return { w, capped: true as const };
-    const baseRole = step === 'rework' ? 'implement' : step;
-    const route = resolveRole(c, baseRole, size, baseRole === 'implement'
-      ? { domain: options.domain ?? 'auto', text: [w.title, w.scene, options.spec ?? ''].join('\n') }
-      : undefined);
+    const route = resolveRole(c, step === 'rework' ? 'implement' : step, size);
     return { w, route, depends, environment, on: options.on, target: step === 'review' ? w.candidate_sha : null,
       commands: orcaCommands(c, environment, w, route, options, depends), capped: false as const };
   };

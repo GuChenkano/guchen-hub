@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { retryOutbox } from '../channels/base.js';
-import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode, taskDomains, type TaskDomain } from './config.js';
+import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode } from './config.js';
 import { hasTable, openDb } from './db.js';
 import { auditDream, listRules, reviewRule, ruleStatuses } from './memory-rules.js';
 import { runDream } from '../prechecks/nightly-dreaming.js';
@@ -14,7 +14,7 @@ const flag = { type: 'boolean' } as const;
 const devOptions = {
   'dev-create': { title: string, repo: string, 'base-branch': string, baseline: string, scene: string,
     'dont-do': string, 'skip-research': flag, 'exempt-review': flag, 'require-verify': flag },
-  'dev-dispatch': { step: string, spec: string, 'spec-file': string, size: string, domain: string, worktree: string,
+  'dev-dispatch': { step: string, spec: string, 'spec-file': string, size: string, worktree: string,
     on: string, 'repo-selector': string, 'dry-run': flag },
   'dev-settle': { outcome: string, commit: string, verdict: string, verify: string, evidence: string, by: string, summary: string, error: string },
   'dev-reconcile': { 'orca-dispatch': string, 'orca-task': string, abandon: flag, reason: string },
@@ -106,12 +106,10 @@ async function runDevCli(action: DevAction) {
         if (!step) throw Error('--step 需要 research、implement、review 或 rework');
         const size = value('size') ?? 'default';
         if (size !== 'default' && size !== 'small') throw Error('未知任务规模：' + size);
-        const domainInput = value('domain');
-        if (domainInput !== undefined && !taskDomains.includes(domainInput as TaskDomain)) throw Error('未知任务领域：' + domainInput);
         const specFile = value('spec-file');
         const spec = value('spec');
         if (specFile !== undefined && spec !== undefined) throw Error('--spec 与 --spec-file 只能指定一个');
-        return json(dispatchStep(db, c, id, { step, size, domain: domainInput as TaskDomain | undefined, dryRun,
+        return json(dispatchStep(db, c, id, { step, size, dryRun,
           spec: specFile === undefined ? spec : readFileSync(specFile, 'utf8').replace(/^\uFEFF/, ''),
           worktree: value('worktree'), on: value('on'), repoSelector: value('repo-selector') }));
       }
@@ -186,7 +184,7 @@ if (action === '--help' || action === '-h' || action === 'help') {
   console.log([
     '用法：npm run cli -- <命令> [--config <配置文件>]',
     'init-db | status | show-routing | print-env [--json]',
-    'resolve-role <角色> [--size default|small] [--domain auto|frontend|backend] [--text <任务描述>]',
+    'resolve-role <角色> [--size default|small]',
     'set-mode <模式>',
     'show-agy-auth | set-agy-auth <isolated|native>',
     'list-outbox | retry-outbox <通知ID> | replay-outbox <通知ID>',
@@ -211,14 +209,13 @@ else if (action && Object.hasOwn(dreamOptions, action)) {
 else if (action === 'resolve-role') {
   const {values,positionals} = parseArgs({
     args: process.argv.slice(3), allowPositionals: true,
-    options: {size: {type: 'string', default: 'default'}, domain: {type: 'string'}, text: {type: 'string'}, config: {type: 'string'}}
+    options: {size: {type: 'string', default: 'default'}, config: {type: 'string'}}
   });
   const [role] = positionals;
-  if (!role || positionals.length !== 1) throw Error('用法：resolve-role <角色> [--size default|small] [--domain auto|frontend|backend] [--text <任务描述>]');
-  const {size,domain,text} = values;
+  if (!role || positionals.length !== 1) throw Error('用法：resolve-role <角色> [--size default|small]');
+  const {size} = values;
   if (size !== 'default' && size !== 'small') throw Error('未知任务规模：'+size);
-  if (domain !== undefined && !taskDomains.includes(domain as TaskDomain)) throw Error('未知任务领域：'+domain);
-  console.log(JSON.stringify(resolveRole(config(values.config),role,size,{domain: domain as TaskDomain | undefined, text}),null,2));
+  console.log(JSON.stringify(resolveRole(config(values.config),role,size),null,2));
 }
 else if (action === 'print-env') {
   const {values} = parseArgs({args:process.argv.slice(3),options:{config:string,json:flag}});

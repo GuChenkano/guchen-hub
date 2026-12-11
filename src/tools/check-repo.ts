@@ -143,22 +143,6 @@ export function checkRepo(root: string): string[] {
     if (file === 'AGENTS.md' && Buffer.byteLength(text, 'utf8') > maxAgentsDocBytes) {
       violations.push(`E3c AGENTS.md：超过精简字节上限（>${maxAgentsDocBytes} bytes）`);
     }
-    if (file === 'config/model-routing.json') {
-      try {
-        const parsed = JSON.parse(text.replace(/^\uFEFF/, '')) as {
-          modes?: Record<string, { roles?: Record<string, { agent?: string; model?: string; lane?: string }> }>;
-        };
-        const modes = parsed.modes ?? {};
-        for (const [modeId, mode] of Object.entries(modes)) {
-          const frontend = mode?.roles?.frontend;
-          if (!frontend || frontend.agent !== 'antigravity' || frontend.model !== 'claude-opus-5-5' || frontend.lane !== 'agy') {
-            violations.push(`E5 config/model-routing.json：modes.${modeId}.roles.frontend 必须指向 antigravity / claude-opus-5-5 (lane: agy)`);
-          }
-        }
-      } catch {
-        violations.push('E5 config/model-routing.json：JSON 格式无效');
-      }
-    }
     if (/\.md$/i.test(file)) violations.push(...markdownViolations(root, file, text));
   }
   return violations;
