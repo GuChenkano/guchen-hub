@@ -185,7 +185,14 @@ type Lane = {enabled?: boolean; model?: string; read_only?: boolean; max_concurr
   wire_api?: string; effort?: {default?: string}};
 type Role = {agent: string; model: string; effort: string | Record<string,string>; lane: string; read_only?: boolean};
 type RoutingMode = {label: string; roles: Record<string,Role>; lanes?: Record<string,Lane>};
+type DispatchPolicy = {
+  strategy: 'maximize_parallel' | 'balanced' | 'serial';
+  forbid_unjustified_serial: boolean;
+  min_parallel_lanes: number;
+  allowed_serial_reasons: string[];
+};
 type RoutingConfig = {
+  dispatch_policy?: DispatchPolicy;
   lanes?: Record<string,Lane>; root_dir?: string; model_catalog_path?: string;
   active_mode: string; modes: Record<string,RoutingMode>;
 };
@@ -226,11 +233,23 @@ function validateRoles(roles: unknown, lanes: Record<string,Lane>, path: string)
         (read_only !== undefined && typeof read_only !== 'boolean')) throw Error(error);
   }
 }
-function readRouting(routingPath: string): RoutingConfig {
+export function readRouting(routingPath: string): RoutingConfig {
   const raw: RoutingConfig = readJson(routingPath);
   if (!isRecord(raw) || !isRecord(raw.modes) || !nonemptyString(raw.active_mode) || !Object.hasOwn(raw.modes,raw.active_mode))
     throw Error('active_mode 必须对应 modes 中的预设');
   if (raw.lanes !== undefined) validateLanes(raw.lanes);
+  const policy = raw.dispatch_policy;
+  if (policy !== undefined) {
+    if (!isRecord(policy) || !['maximize_parallel','balanced','serial'].includes(policy.strategy))
+      throw Error('dispatch_policy.strategy 必须为 maximize_parallel、balanced 或 serial');
+    if (typeof policy.forbid_unjustified_serial !== 'boolean')
+      throw Error('dispatch_policy.forbid_unjustified_serial 必须为布尔值');
+    if (!Number.isSafeInteger(policy.min_parallel_lanes) || policy.min_parallel_lanes < 1)
+      throw Error('dispatch_policy.min_parallel_lanes 必须为正安全整数');
+    if (!Array.isArray(policy.allowed_serial_reasons) || !policy.allowed_serial_reasons.length ||
+        !policy.allowed_serial_reasons.every(nonemptyString))
+      throw Error('dispatch_policy.allowed_serial_reasons 必须为非空字符串数组');
+  }
   for (const [id,mode] of Object.entries(raw.modes)) {
     const path = 'modes.'+id;
     if (!isRecord(mode) || !nonemptyString(mode.label)) throw Error(path+'.label 必须为非空字符串');
@@ -247,7 +266,7 @@ export function routing(c: Config) {
     if (lane.codex_home) lane.codex_home = resolve(c.root,lane.codex_home);
     if (lane.gemini_home) lane.gemini_home = resolve(c.root,lane.gemini_home);
   }
-  return {active_mode:raw.active_mode, modes:raw.modes, roles:mode.roles, lanes,
+  return {active_mode:raw.active_mode, modes:raw.modes, roles:mode.roles, lanes, dispatch_policy:raw.dispatch_policy,
     root_dir:resolve(c.root,raw.root_dir ?? '.'), model_catalog_path:resolve(c.root,raw.model_catalog_path ?? layout.catalog),
     orca_serve:c.orca_serve};
 }
@@ -259,7 +278,10 @@ export function laneRouting(c: Config, lane?: string) {
   return route;
 }
 export function resolveRole(c: Config, roleName: string, size: 'default' | 'small' = 'default') {
-  const {active_mode,modes,lanes,roles} = routing(c);
+  return resolveRoutingRole(routing(c),c.agy_auth_mode,roleName,size);
+}
+export function resolveRoutingRole(route: ReturnType<typeof routing>, authMode: AgyAuthMode, roleName: string, size: 'default' | 'small' = 'default') {
+  const {active_mode,modes,lanes,roles} = route;
   if (!Object.hasOwn(roles,roleName)) throw Error('未知编排角色：'+roleName);
   if (size !== 'default' && size !== 'small') throw Error('未知任务规模：'+size);
   const role = roles[roleName]!;
@@ -268,7 +290,7 @@ export function resolveRole(c: Config, roleName: string, size: 'default' | 'smal
   if (lane.enabled === false) throw Error('泳道已禁用：'+role.lane);
   return {
     active_mode,label:modes[active_mode]!.label,role:roleName,agent:role.agent,model:role.model,effort,lane:role.lane,
-    ...(role.lane === 'agy' ? {agy_auth_mode:c.agy_auth_mode} : {}),
+    ...(role.lane === 'agy' ? {agy_auth_mode:authMode} : {}),
     max_concurrency:lane.max_concurrency ?? 0,read_only:role.read_only === true || lane.read_only === true
   };
 }

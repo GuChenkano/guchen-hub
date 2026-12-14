@@ -11,6 +11,7 @@ import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { ROOT, config, cleanEnv, laneRouting, routing, type AgyAuthMode } from '../dist/control-plane/config.js';
+import { planParallelTasks, validateParallelPlan } from '../dist/control-plane/parallel-plan.js';
 import { serve } from '../dist/control-plane/daemon.js';
 import { openDb } from '../dist/control-plane/db.js';
 import { devWhy, dispatchStep, fastForwardWorkflow, reconcileDispatch, type OrcaRunner } from '../dist/control-plane/dev-flow.js';
@@ -102,13 +103,122 @@ test('多连接槽位、缩容、无锁直通及配置校验',t=>{
     }
     assert.equal(db.prepare('SELECT count(*) n FROM lane_locks').get()?.n,2);
     const route=JSON.parse(read(c.routing_config));
-    assert.equal(route.lanes.foreground.max_concurrency,3);assert.equal(route.lanes.background.max_concurrency,1);
+    assert.equal(route.lanes.foreground.max_concurrency,3);assert.equal(route.lanes.background.max_concurrency,3);
     for(const value of [-1,0.5,'2',null]){
       route.lanes.background.max_concurrency=value;writeFileSync(c.routing_config,JSON.stringify(route));
       assert.throws(()=>routing(c),/max_concurrency/);
     }
   } finally {d.close();}
 });
+test('dispatch_policy 严格校验、兼容旧配置并透出 show-routing', t => {
+  const {c,p}=rig(t), route=JSON.parse(read(c.routing_config));
+  const show=spawnSync(process.execPath,[join(ROOT,'dist/control-plane/cli.js'),'show-routing','--config',p],
+    {encoding:'utf8',env:cleanEnv()});
+  passed(show);
+  const policy=route.dispatch_policy;
+  assert.deepEqual(JSON.parse(show.stdout).dispatch_policy,policy);
+  for(const invalid of [null, {strategy:'fast'}, {forbid_unjustified_serial:1}, {min_parallel_lanes:0},
+      {min_parallel_lanes:1.5}, {min_parallel_lanes:2**53}, {allowed_serial_reasons:[]},
+      {allowed_serial_reasons:['ok',' ']}, {allowed_serial_reasons:[1]}, {allowed_serial_reasons:'reason'}]) {
+    route.dispatch_policy=invalid && {...policy,...invalid};
+    writeFileSync(c.routing_config,JSON.stringify(route));
+    assert.throws(()=>routing(c),/dispatch_policy/);
+  }
+  for(const strategy of ['balanced','serial',undefined]) {
+    route.dispatch_policy=strategy && {...policy,strategy};
+    writeFileSync(c.routing_config,JSON.stringify(route));
+    assert.equal(routing(c).dispatch_policy?.strategy,strategy);
+    assert.equal(validateParallelPlan(c,{tasks:[{id:'a',role:'implement'},{id:'b',role:'implement'}],waves:[['a'],['b']]}).ok,true);
+  }
+});
+
+test('plan-parallel 独立写入与同路径只读按各泳道容量并发', t => {
+  const {c}=rig(t);
+  const writes=Array.from({length:4},(_,index)=>({id:`w${index}`,role:'implement',files:[`src/${index}`]}));
+  const reads=Array.from({length:4},(_,index)=>({id:`r${index}`,role:'research',scopes:['src']}));
+  const result=planParallelTasks(c,[...writes,...reads]);
+  assert.equal(result.strategy,'maximize_parallel');
+  assert.equal(result.ok,true);
+  assert.equal(result.serial_required,false);
+  assert.equal(result.optimal_wave_count,2);
+  assert.equal(result.max_parallelism,6);
+  assert.deepEqual(result.waves.map(wave=>wave.tasks),[['w0','w1','w2','r0','r1','r2'],['w3','r3']]);
+  assert.deepEqual({...result.waves[0]!.lanes},{foreground:3,background:3});
+  assert.equal(planParallelTasks(c,[{id:'a',role:'review',files:['src']},...writes.slice(0,2)]).max_parallelism,3);
+});
+
+test('plan-parallel 规范化写范围、独占键、依赖链与无效任务', t => {
+  const {c}=rig(t);
+  const first={id:'a',role:'implement',files:['src\\app/./main.ts']};
+  const second={id:'b',role:'implement'};
+  for(const task of [{...second,files:['src/app/main.ts']},{...second,scopes:['src/lib/../app/']},
+      {...second,scopes:['.']},{...second,depends_on:['a']}]) {
+    const result=planParallelTasks(c,[first,task]);
+    assert.equal(result.serial_required,true);
+    assert.deepEqual(result.waves.map(wave=>wave.tasks),[['a'],['b']]);
+  }
+  assert.equal(planParallelTasks(c,[first,{...second,scopes:['src/application']}]).max_parallelism,2);
+  assert.equal(planParallelTasks(c,[first,second].map(task=>({...task,exclusive_key:'deploy'}))).serial_required,true);
+  const unlock=planParallelTasks(c,[{...second,files:first.files},first,{id:'c',role:'review',depends_on:['a']}]);
+  assert.equal(unlock.serial_required,false);
+  assert.equal(unlock.optimal_wave_count,2);
+  const chain=[{id:'c',role:'review',depends_on:['b']},{...second,depends_on:['a']},first];
+  assert.deepEqual(planParallelTasks(c,chain).waves.map(wave=>wave.tasks),[['a'],['b'],['c']]);
+  assert.throws(()=>planParallelTasks(c,[...chain.slice(0,2),{...first,depends_on:['c']}]),/环路/);
+  assert.throws(()=>planParallelTasks(c,chain.slice(0,2)),/未知任务/);
+  assert.throws(()=>planParallelTasks(c,[first,first]),/重复/);
+  assert.throws(()=>planParallelTasks(c,[{...first,role:'toString'}]),/未知编排角色/);
+  assert.throws(()=>planParallelTasks(c,[{...first,id:' '}]),/id/);
+  assert.throws(()=>planParallelTasks(c,[{...first,scopes:'src'}]),/scopes/);
+});
+
+test('plan-parallel --check 识别漏并发和伪造理由，合法理由不能越过安全限制', t => {
+  const {c}=rig(t);
+  const tasks=['a','b','c','d'].map(id=>({id,role:'implement'}));
+  const partial={tasks:[...tasks.slice(0,3),{...tasks[3],depends_on:['a']}],waves:[['a','b'],['c'],['d']]};
+  const result=validateParallelPlan(c,partial);
+  assert.equal(result.ok,false);
+  assert.match(result.violations.join(';'),/c .*第 1 波.*a, b/);
+  assert.match(result.violations.join(';'),/d .*第 2 波.*c/);
+  assert.equal(validateParallelPlan(c,{tasks,waves:[['a','b','c'],['d']]}).ok,true);
+  for(const waves of [[['a','b','c','d']],[['a','b'],['c']],[['a','a','b'],['c','d']],[['unknown'],['b','c','d']],[[],['a','b'],['c','d']]]) {
+    assert.equal(validateParallelPlan(c,{tasks,waves,serial_reason:'single_target_operation'}).ok,false);
+  }
+  const pair=tasks.slice(0,2);
+  for(const invalid of [pair.map(task=>({...task,files:['same']})),[pair[0],{...pair[1],depends_on:['a']}]]) {
+    assert.equal(validateParallelPlan(c,{tasks:invalid,waves:[['a','b']],serial_reason:'single_atomic_file'}).ok,false);
+  }
+});
+
+test('plan-parallel CLI JSON、文件、stdin 和 --check 退出码', t => {
+  const {root,p}=rig(t);
+  const run=(args:string[],input='')=>spawnSync(process.execPath,
+    [join(ROOT,'dist/control-plane/cli.js'),'plan-parallel',...args,'--config',p],{encoding:'utf8',env:cleanEnv(),input});
+  const first={id:'a',role:'implement',files:['src/a']}, second={id:'b',role:'implement',files:['src/b']};
+  const plan={tasks:[first,second],waves:[['a'],['b']]};
+  for(const serial_reason of [undefined,'unknown','shared_file_write_conflict','strict_data_dependency']) {
+    const result=run(['--check','--json',JSON.stringify({...plan,serial_reason})]);
+    assert.equal(result.status,1);
+    const data=JSON.parse(result.stdout);
+    assert.equal(data.ok,false);
+    assert.match(data.violations[0],/b .*第 1 波.*a/);
+    assert.deepEqual(data.waves[0].tasks,['a','b']);
+  }
+  for(const valid of [{...plan,serial_reason:'single_atomic_file'},{...plan,serial_reason:'single_target_operation'},
+      {...plan,tasks:[first,{...second,scopes:['src']}]},{...plan,tasks:[first,{...second,depends_on:['a']}]},
+      {tasks:[first],waves:[['a']]}]) {
+    const result=run(['--check','-'],JSON.stringify(valid));
+    passed(result);
+    assert.equal(JSON.parse(result.stdout).ok,true);
+  }
+  const file=join(root,'plan.json');
+  writeFileSync(file,JSON.stringify(plan.tasks));
+  const result=run(['--file',file]);
+  passed(result);
+  assert.equal(JSON.parse(result.stdout).max_parallelism,2);
+  assert.equal(run(['--check','--file','-'],JSON.stringify(plan)).status,1);
+});
+
 test('三条宿主泳道在两端拒绝显式 null，省略容量时使用不限值',t=>{
   const {c}=rig(t), route=JSON.parse(read(c.routing_config));
   const extra={GH_COMMON:join(ROOT,'scripts/ps/a1-common.ps1'),HUB_ROOT:c.root};
@@ -2385,12 +2495,14 @@ test('① 锁忙时保存重启异常，归零后重放并执行完整冷却',as
   const {c,db}=rig(t),raw=fixture('healthy');let now=Date.now(),calls=0;
   const run=()=>patrol(c,db,token,async()=>{calls++;return {status:'completed',report:'模拟初诊'};},async()=>project(raw,c.cred_proxy,now),()=>now);
   assert.equal(await run(),0);assert.equal(calls,0);
-  const owner=acquire(db,'background',60000,now)!;
+  const limit=routing(c).lanes.background!.max_concurrency!;
+  const owners=Array.from({length:limit},()=>acquire(db,'background',60000,now,limit)!);
   raw.containers[0].restart_count=2;
   assert.equal(await run(),1);assert.equal(calls,0);
   assert.ok(db.prepare('SELECT anomaly_fingerprint FROM events_inbox').get());
   assert.equal(db.prepare("SELECT action FROM audit_log WHERE caller='patrol'").get()?.action,'lock_busy');
-  release(db,'background',owner);now+=59999;
+  for(const owner of owners) release(db,'background',owner);
+  now+=59999;
   await run();assert.equal(calls,0);now++;
   assert.equal(await run(),0);assert.equal(calls,1);assert.equal(db.prepare('SELECT * FROM events_inbox').get(),undefined);
   raw.containers[0].restart_count++;assert.equal(await run(),1);assert.equal(calls,1);
@@ -3825,6 +3937,33 @@ test('仓库静态检查通过当前仓库', () => {
   assert.deepEqual(checkRepo(PACKAGE_ROOT), []);
 });
 
+test('E4 阻止移除并发策略、串行降级和泳道缩容', t => {
+  const {root,c}=rig(t);
+  const route=JSON.parse(read(c.routing_config));
+  const violations=()=>checkRepo(root).filter(message=>message.startsWith('E4 config/model-routing.json：'));
+  assert.deepEqual(violations(),[]);
+  for(const overrides of [{strategy:'serial'},{forbid_unjustified_serial:false},{min_parallel_lanes:1},undefined]) {
+    writeFileSync(c.routing_config,JSON.stringify({...route,dispatch_policy:overrides && {...route.dispatch_policy,...overrides}}));
+    assert.equal(violations().length,1);
+  }
+  for(const lane of ['background','foreground']) {
+    const changed=structuredClone(route);
+    changed.lanes[lane].max_concurrency=1;
+    writeFileSync(c.routing_config,JSON.stringify(changed));
+    assert.match(violations()[0]!,new RegExp(lane));
+  }
+  route.modes.sprint.lanes.background.max_concurrency=1;
+  writeFileSync(c.routing_config,JSON.stringify(route));
+  assert.match(violations()[0]!,/sprint/);
+  rmSync(c.routing_config);
+  assert.equal(violations().length,1);
+});
+
+function copyRepoRouting(root:string) {
+  mkdirSync(join(root,'config'),{recursive:true});
+  copyFileSync(join(PACKAGE_ROOT,'config/model-routing.json'),join(root,'config/model-routing.json'));
+}
+
 test('仓库静态检查按规则编号报告违规', async t => {
   const scratch = join(PACKAGE_ROOT, '.scratch');
   mkdirSync(scratch, { recursive: true });
@@ -3854,6 +3993,7 @@ test('仓库静态检查按规则编号报告违规', async t => {
       });
       writeFileSync(join(root, '.env.example'), 'export HUB_ROOT="."\n');
       writeFileSync(join(root, '.gitignore'), ignores);
+      copyRepoRouting(root);
       const path = join(root, file);
       mkdirSync(resolve(path, '..'), { recursive: true });
       writeFileSync(path, content);
@@ -3872,6 +4012,7 @@ test('仓库静态检查使用 Git 索引并跳过工作区已删除的文件', 
   });
   writeFileSync(join(root, '.env.example'), 'HUB_ROOT=.\n');
   copyFileSync(join(PACKAGE_ROOT, '.gitignore'), join(root, '.gitignore'));
+  copyRepoRouting(root);
   mkdirSync(join(root, 'runtime'));
   const database = join(root, 'runtime/state.sqlite');
   writeFileSync(database, '');

@@ -5,6 +5,7 @@ import { retryOutbox } from '../channels/base.js';
 import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode } from './config.js';
 import { hasTable, openDb } from './db.js';
 import { auditDream, listRules, reviewRule, ruleStatuses } from './memory-rules.js';
+import { planParallelTasks, validateParallelPlan } from './parallel-plan.js';
 import { runDream } from '../prechecks/nightly-dreaming.js';
 import { createWorkflow, devEvents, devStatus, devWhy, dispatchStep, fastForwardWorkflow, reconcileDispatch, settleDispatch,
   waiveWorkflow, workerSteps } from './dev-flow.js';
@@ -185,6 +186,7 @@ if (action === '--help' || action === '-h' || action === 'help') {
     '用法：npm run cli -- <命令> [--config <配置文件>]',
     'init-db | status | show-routing | print-env [--json]',
     'resolve-role <角色> [--size default|small]',
+    'plan-parallel (--file <路径> | --json <文本> | -) [--check]',
     'set-mode <模式>',
     'show-agy-auth | set-agy-auth <isolated|native>',
     'list-outbox | retry-outbox <通知ID> | replay-outbox <通知ID>',
@@ -203,6 +205,26 @@ else if (action && Object.hasOwn(dreamOptions, action)) {
   try { runDreamCli(action as DreamAction); }
   catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}
+else if (action === 'plan-parallel') {
+  try {
+    const {values, positionals} = parseArgs({args: process.argv.slice(3), allowPositionals: true,
+      options: {file: string, json: string, check: flag, config: string}});
+    if (Number(values.file !== undefined) + Number(values.json !== undefined) + positionals.length !== 1 ||
+        positionals.some(value => value !== '-')) throw Error('请选择一种输入：--file <路径>、--json <文本> 或 -');
+    const source = values.file ?? values.json ?? '-';
+    const raw = source === '-' ? readFileSync(0, 'utf8') : values.file !== undefined ? readFileSync(source, 'utf8') : source;
+    let input: unknown;
+    try { input = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+    catch { throw Error('任务清单 JSON 格式无效'); }
+    const run = values.check ? validateParallelPlan : planParallelTasks;
+    const result = run(config(values.config), input);
+    json(result);
+    if (values.check && !result.ok) process.exitCode = 1;
+  } catch (error) {
+    json({ok: false, violations: [error instanceof Error ? error.message : String(error)]});
     process.exitCode = 1;
   }
 }

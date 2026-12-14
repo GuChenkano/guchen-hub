@@ -1,5 +1,16 @@
 {
   "active_mode": "normal",
+  "dispatch_policy": {
+    "strategy": "maximize_parallel",
+    "forbid_unjustified_serial": true,
+    "min_parallel_lanes": 2,
+    "allowed_serial_reasons": [
+      "shared_file_write_conflict",
+      "strict_data_dependency",
+      "single_atomic_file",
+      "single_target_operation"
+    ]
+  },
   "lanes": {
     "foreground": {
       "agent": "codex",
@@ -17,7 +28,7 @@
       "effort": {
         "default": "high"
       },
-      "max_concurrency": 1,
+      "max_concurrency": 3,
       "read_only": true,
       "codex_home": "runtime/codex-home-background",
       "provider_name": "guchen_hub_bg",

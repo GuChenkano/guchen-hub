@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
+import { readRouting } from '../control-plane/config.js';
 import { PACKAGE_ROOT } from '../control-plane/env.js';
 
 const commitSubject = /^\[(\d{4})-(\d{2})-(\d{2})\]\[(FEAT|FIX|DOCS|REFACTOR|TEST|PERF|STYLE|CHORE)\] (.+)$/;
@@ -94,9 +95,38 @@ function markdownViolations(root: string, file: string, text: string): string[] 
   return violations;
 }
 
+function checkDispatchPolicy(root: string): string[] {
+  const file = 'config/model-routing.json';
+  const path = join(root, file);
+  const prefix = `E4 ${file}：`;
+  const violations: string[] = [];
+  try {
+    if (!lstatSync(path, {throwIfNoEntry: false})?.isFile() || !isInside(root, realpathSync(path)))
+      return [prefix + '缺少仓库内的路由配置文件'];
+    const {dispatch_policy, lanes, modes} = readRouting(path);
+    if (!dispatch_policy) violations.push(prefix + '缺少 dispatch_policy');
+    else {
+      if (dispatch_policy.strategy !== 'maximize_parallel') violations.push(prefix + 'strategy 必须为 maximize_parallel');
+      if (!dispatch_policy.forbid_unjustified_serial) violations.push(prefix + 'forbid_unjustified_serial 必须为 true');
+      if (dispatch_policy.min_parallel_lanes < 2) violations.push(prefix + 'min_parallel_lanes 必须至少为 2');
+    }
+    for (const lane of ['foreground', 'background']) {
+      const field = `lanes.${lane}.max_concurrency 必须至少为 2`;
+      if ((lanes?.[lane]?.max_concurrency ?? 0) < 2) violations.push(prefix + field);
+      for (const [id, mode] of Object.entries(modes)) {
+        const limit = mode.lanes?.[lane]?.max_concurrency;
+        if (limit !== undefined && limit < 2) violations.push(prefix + `modes.${id}.` + field);
+      }
+    }
+  } catch (error) {
+    violations.push(prefix + (error instanceof Error ? error.message : '路由配置无效'));
+  }
+  return violations;
+}
+
 export function checkRepo(root: string): string[] {
   root = realpathSync(root);
-  const violations: string[] = [];
+  const violations = checkDispatchPolicy(root);
   const envFile = join(root, '.env.example');
   const ignoreFile = join(root, '.gitignore');
   const hasEnvTemplate = existsSync(envFile);
