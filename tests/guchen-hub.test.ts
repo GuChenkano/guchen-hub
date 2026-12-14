@@ -181,7 +181,7 @@ test('CLI 确定性解析角色并保留切换模式前后的泳道约束',t=>{
   assert.deepEqual(readRoles(),expected);
   passed(cli('set-mode','sprint'));
   assert.deepEqual(readRoles(),expected.map(role => ({
-    ...role,active_mode:'sprint',label:'速蹬模式',model:'gpt-6.2-astra-fast'
+    ...role,active_mode:'sprint',label:'速蹬模式',model:'gpt-6.3-astra'
   })));
 
   for (const args of [[],['invalid'],['review','--size','large'],['review','--size']]) {
@@ -350,7 +350,7 @@ test('Opus 5.5 将实施和返修派给 Antigravity 并保留只读 Codex 角色
   assert.deepEqual([review.agent,review.model,review.effort,review.read_only],['codex','gpt-6.2-astra','xhigh',true]);
   f.settle(review.dispatch_id,'--verdict','rejected','--summary','返修夹具');
   check('rework','small','medium');
-  for(const [mode,model] of [['sprint','gpt-6.2-astra-fast'],['normal','gpt-6.2-sol']]) {
+  for(const [mode,model] of [['sprint','gpt-6.3-astra'],['normal','gpt-6.2-sol']]) {
     assert.equal(f.json('set-mode',mode!).active_mode,mode);
     const route=f.json('resolve-role','implement');
     assert.deepEqual([route.agent,route.model,route.lane],['codex',model,'foreground']);
@@ -426,7 +426,7 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
   const preview = f.json('dev-dispatch', w.id, '--step', 'research', '--spec-file', spec, '--dry-run');
   assert.deepEqual(preview.commands.map((call: {args: string[]}) => call.args[1]), ['run-create', 'task-create', 'worker-start']);
   assert.match(preview.commands[1].stdin, /W1.*[\s\S]*个人内部工具[\s\S]*禁止发布[\s\S]*查找最小改动/);
-  assert.match(preview.commands[2].command_line, /'--model' 'gpt-6\.2-astra-fast' '--effort' 'high'/);
+  assert.match(preview.commands[2].command_line, /'--model' 'gpt-6\.3-astra' '--effort' 'high'/);
   assert.equal(preview.route.read_only, true);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM dev_dispatches').get()?.n, 0);
   assert.equal(devWhy(f.db, w.id).length, 1);
@@ -436,13 +436,13 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
   f.settle(research.dispatch_id, '--summary', '调研完成');
   const sha = f.candidate();
   const impl = f.start('implement', w.id, { size: 'small' });
-  assert.deepEqual([impl.active_mode, impl.model, impl.effort], ['sprint', 'gpt-6.2-astra-fast', 'medium']);
+  assert.deepEqual([impl.active_mode, impl.model, impl.effort], ['sprint', 'gpt-6.3-astra', 'medium']);
   assert.throws(() => f.settle(impl.dispatch_id), /候选 SHA/);
   f.settle(impl.dispatch_id, '--commit', sha, '--verify', '独立库测试通过');
   assert.equal(f.flow().verified_sha, sha);
 
   const sprint = f.json('dev-dispatch', w.id, '--step', 'review', '--dry-run');
-  assert.deepEqual([sprint.route.active_mode, sprint.route.model, sprint.route.effort], ['sprint', 'gpt-6.2-astra-fast', 'xhigh']);
+  assert.deepEqual([sprint.route.active_mode, sprint.route.model, sprint.route.effort], ['sprint', 'gpt-6.3-astra', 'xhigh']);
   assert.equal(sprint.target_sha, sha);
   passed(f.cli('set-mode', 'normal'));
   const review = f.start('review');

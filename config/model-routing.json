@@ -81,21 +81,21 @@
       "roles": {
         "research": {
           "agent": "codex",
-          "model": "gpt-6.2-astra-fast",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "background": {
           "agent": "codex",
-          "model": "gpt-6.2-astra-fast",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "implement": {
           "agent": "codex",
-          "model": "gpt-6.2-astra-fast",
+          "model": "gpt-6.3-astra",
           "effort": {
             "default": "high",
             "small": "medium"
@@ -104,7 +104,7 @@
         },
         "review": {
           "agent": "codex",
-          "model": "gpt-6.2-astra-fast",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "lane": "foreground",
           "read_only": true
@@ -112,10 +112,10 @@
       },
       "lanes": {
         "foreground": {
-          "model": "gpt-6.2-astra-fast"
+          "model": "gpt-6.3-astra"
         },
         "background": {
-          "model": "gpt-6.2-astra-fast"
+          "model": "gpt-6.3-astra"
         },
         "agy": {
           "model": "Gemini 4 Neon (High)"
