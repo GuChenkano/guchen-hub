@@ -54,6 +54,7 @@ function rig(t:TestContext, agyAuthMode:AgyAuthMode='isolated', nativeFixture=fa
   c.patrol.enabled=true;c.patrol.wake_ai_on_anomaly=true;
   for(const dir of ['config','memory/user-notes','runtime','staging']) mkdirSync(join(root,dir),{recursive:true});
   copyFileSync(c.routing_config,join(root,'config/model-routing.json'));
+  copyFileSync(join(ROOT,'config/model-catalog.json'),join(root,'config/model-catalog.json'));
   c.root=root; c.state_db=join(root,'runtime/state.sqlite'); c.routing_config=join(root,'config/model-routing.json');
   c.lane_launcher=join(root,'scripts/ps/invoke-lane.ps1'); c.cred_proxy.port=0; c.cred_proxy.mode='fixture';
   const p=join(root,'config/guchen-hub.json');
@@ -3959,9 +3960,23 @@ test('E4 阻止移除并发策略、串行降级和泳道缩容', t => {
   assert.equal(violations().length,1);
 });
 
+test('E4 验证模型目录覆盖路由中的 Codex 模型（含 gpt-6.3-astra）', t => {
+  const {root}=rig(t);
+  const catalogPath=join(root,'config/model-catalog.json');
+  const catalog=JSON.parse(read(catalogPath)) as {models:{slug:string}[]};
+  assert.ok(catalog.models.some(model=>model.slug==='gpt-6.3-astra'));
+  const violations=()=>checkRepo(root).filter(message=>message.startsWith('E4 config/model-catalog.json：'));
+  assert.deepEqual(violations(),[]);
+  writeFileSync(catalogPath,JSON.stringify({models:catalog.models.filter(model=>model.slug!=='gpt-6.3-astra')}));
+  assert.deepEqual(violations(),['E4 config/model-catalog.json：缺少路由引用的 Codex 模型：gpt-6.3-astra']);
+  rmSync(catalogPath);
+  assert.equal(violations().length,1);
+});
+
 function copyRepoRouting(root:string) {
   mkdirSync(join(root,'config'),{recursive:true});
   copyFileSync(join(PACKAGE_ROOT,'config/model-routing.json'),join(root,'config/model-routing.json'));
+  copyFileSync(join(PACKAGE_ROOT,'config/model-catalog.json'),join(root,'config/model-catalog.json'));
 }
 
 test('仓库静态检查按规则编号报告违规', async t => {

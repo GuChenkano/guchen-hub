@@ -95,6 +95,38 @@ function markdownViolations(root: string, file: string, text: string): string[] 
   return violations;
 }
 
+function checkModelCatalog(root: string, routing: ReturnType<typeof readRouting>): string[] {
+  const file = 'config/model-catalog.json';
+  const path = join(root, file);
+  const prefix = `E4 ${file}：`;
+  if (!lstatSync(path, {throwIfNoEntry: false})?.isFile() || !isInside(root, realpathSync(path)))
+    return [prefix + '缺少仓库内的模型目录文件'];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    return [prefix + (error instanceof Error ? error.message : '模型目录 JSON 无效')];
+  }
+  const models = parsed && typeof parsed === 'object' ? (parsed as {models?: unknown}).models : undefined;
+  if (!Array.isArray(models)) return [prefix + '缺少 models 数组'];
+  const slugs = new Set<string>();
+  for (const item of models) {
+    const slug = item && typeof item === 'object' ? (item as {slug?: unknown}).slug : undefined;
+    if (typeof slug === 'string' && slug.trim()) slugs.add(slug.trim());
+  }
+  const missing = new Set<string>();
+  const codexLanes = new Set(Object.entries(routing.lanes ?? {}).filter(([, l]) => l.agent === 'codex').map(([id]) => id));
+  for (const mode of Object.values(routing.modes)) {
+    for (const role of Object.values(mode.roles)) {
+      if (role.agent === 'codex' && role.model && !slugs.has(role.model)) missing.add(role.model);
+    }
+    for (const [id, lane] of Object.entries(mode.lanes ?? {})) {
+      if (codexLanes.has(id) && lane.model && !slugs.has(lane.model)) missing.add(lane.model);
+    }
+  }
+  return [...missing].sort().map(model => prefix + `缺少路由引用的 Codex 模型：${model}`);
+}
+
 function checkDispatchPolicy(root: string): string[] {
   const file = 'config/model-routing.json';
   const path = join(root, file);
@@ -103,7 +135,8 @@ function checkDispatchPolicy(root: string): string[] {
   try {
     if (!lstatSync(path, {throwIfNoEntry: false})?.isFile() || !isInside(root, realpathSync(path)))
       return [prefix + '缺少仓库内的路由配置文件'];
-    const {dispatch_policy, lanes, modes} = readRouting(path);
+    const routing = readRouting(path);
+    const {dispatch_policy, lanes, modes} = routing;
     if (!dispatch_policy) violations.push(prefix + '缺少 dispatch_policy');
     else {
       if (dispatch_policy.strategy !== 'maximize_parallel') violations.push(prefix + 'strategy 必须为 maximize_parallel');
@@ -118,6 +151,7 @@ function checkDispatchPolicy(root: string): string[] {
         if (limit !== undefined && limit < 2) violations.push(prefix + `modes.${id}.` + field);
       }
     }
+    violations.push(...checkModelCatalog(root, routing));
   } catch (error) {
     violations.push(prefix + (error instanceof Error ? error.message : '路由配置无效'));
   }
