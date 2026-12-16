@@ -1,0 +1,90 @@
+{
+  "name": "example-webapp",
+  "default_base_branch": "main",
+  "iter_verify": {
+    "default_commands": [
+      "git diff --check",
+      "npm run lint:repo"
+    ],
+    "rules": [
+      {
+        "name": "feature-panel-frontend",
+        "side": "frontend",
+        "match_globs": [
+          "frontend/src/features/FeaturePanel*",
+          "frontend/src/features/feature-panel.css"
+        ],
+        "commands": [
+          "npm run build:web (max 1x)",
+          "node scripts/check-frontend-rules.mjs"
+        ],
+        "browser_check": "node tests/e2e/feature_panel_browser.cjs --no-screenshots",
+        "forbid_screenshots": true
+      },
+      {
+        "name": "webapp-frontend",
+        "side": "frontend",
+        "match_globs": [
+          "frontend/src/**",
+          "templates/*.html"
+        ],
+        "commands": [
+          "npm run build:web (max 1x)",
+          "node scripts/check-frontend-rules.mjs"
+        ],
+        "browser_check": "node tests/e2e/webapp_smoke_browser.cjs --no-screenshots",
+        "forbid_screenshots": true
+      },
+      {
+        "name": "i18n-catalog-defer",
+        "side": "i18n",
+        "match_globs": [
+          "frontend/i18n/**"
+        ],
+        "commands": [
+          "node scripts/check-frontend-rules.mjs all"
+        ],
+        "tracks_i18n": true
+      },
+      {
+        "name": "webapp-backend",
+        "side": "backend",
+        "match_globs": [
+          "backend/**/*.py",
+          "tests/backend/test_*.py"
+        ],
+        "commands": [
+          "ruff check --no-cache <changed-py-files>",
+          "pytest tests/backend/test_feature.py"
+        ]
+      }
+    ]
+  },
+  "release_verify": {
+    "commands": [
+      "node scripts/check-frontend-rules.mjs all",
+      "npm run lint:repo",
+      "node tests/e2e/feature_panel_browser.cjs",
+      "node tests/e2e/webapp_smoke_browser.cjs",
+      "node tests/e2e/full_regression_browser.cjs",
+      "pytest tests/backend/"
+    ],
+    "require_i18n_review": true,
+    "require_code_review": true,
+    "require_clean_worktrees": true,
+    "require_explicit_approval": true
+  },
+  "safety_rules": {
+    "max_builds_per_iter": 1,
+    "reuse_data_volume": true,
+    "protected_branches": [
+      "main"
+    ],
+    "forbidden_commands": [
+      "scripts/sync-data --force",
+      "git push",
+      "python manage.py migrate"
+    ],
+    "scoped_lint_only": true
+  }
+}

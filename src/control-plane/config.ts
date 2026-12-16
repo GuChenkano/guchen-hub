@@ -185,6 +185,19 @@ type Lane = {enabled?: boolean; model?: string; read_only?: boolean; max_concurr
   wire_api?: string; effort?: {default?: string}};
 type Role = {agent: string; model: string; effort: string | Record<string,string>; lane: string; read_only?: boolean};
 type RoutingMode = {label: string; roles: Record<string,Role>; lanes?: Record<string,Lane>};
+export type WorkflowTrack = 'iter' | 'release';
+export type VerifyMode = 'scoped' | 'full';
+export type WorkflowProfile = {
+  label: string;
+  verify_mode: VerifyMode;
+  allow_parallel_lanes: boolean;
+  single_side_direct_hotdeploy: boolean;
+  skip_wave2_retest: boolean;
+  defer_i18n_review: boolean;
+  defer_code_review: boolean;
+  require_approval_gate: boolean;
+};
+export type WorkflowProfiles = Record<WorkflowTrack, WorkflowProfile>;
 type DispatchPolicy = {
   strategy: 'maximize_parallel' | 'balanced' | 'serial';
   forbid_unjustified_serial: boolean;
@@ -193,6 +206,7 @@ type DispatchPolicy = {
 };
 type RoutingConfig = {
   dispatch_policy?: DispatchPolicy;
+  workflow_profiles?: Partial<WorkflowProfiles>;
   lanes?: Record<string,Lane>; root_dir?: string; model_catalog_path?: string;
   active_mode: string; modes: Record<string,RoutingMode>;
 };
@@ -233,11 +247,31 @@ function validateRoles(roles: unknown, lanes: Record<string,Lane>, path: string)
         (read_only !== undefined && typeof read_only !== 'boolean')) throw Error(error);
   }
 }
+function validateWorkflowProfiles(profiles: unknown) {
+  if (!isRecord(profiles)) throw Error('workflow_profiles 必须为对象');
+  const tracks: WorkflowTrack[] = ['iter', 'release'];
+  const bools = ['allow_parallel_lanes', 'single_side_direct_hotdeploy', 'skip_wave2_retest',
+    'defer_i18n_review', 'defer_code_review', 'require_approval_gate'] as const;
+  for (const key of Object.keys(profiles)) {
+    if (!tracks.includes(key as WorkflowTrack)) throw Error('未知工作流轨道：' + key);
+  }
+  for (const track of tracks) {
+    const profile = profiles[track];
+    if (!isRecord(profile)) throw Error('workflow_profiles.' + track + ' 必须为对象');
+    if (!nonemptyString(profile.label)) throw Error('workflow_profiles.' + track + '.label 必须为非空字符串');
+    if (profile.verify_mode !== 'scoped' && profile.verify_mode !== 'full')
+      throw Error('workflow_profiles.' + track + '.verify_mode 必须为 scoped 或 full');
+    for (const flag of bools) {
+      if (typeof profile[flag] !== 'boolean') throw Error(`workflow_profiles.${track}.${flag} 必须为布尔值`);
+    }
+  }
+}
 export function readRouting(routingPath: string): RoutingConfig {
   const raw: RoutingConfig = readJson(routingPath);
   if (!isRecord(raw) || !isRecord(raw.modes) || !nonemptyString(raw.active_mode) || !Object.hasOwn(raw.modes,raw.active_mode))
     throw Error('active_mode 必须对应 modes 中的预设');
   if (raw.lanes !== undefined) validateLanes(raw.lanes);
+  if (raw.workflow_profiles !== undefined) validateWorkflowProfiles(raw.workflow_profiles);
   const policy = raw.dispatch_policy;
   if (policy !== undefined) {
     if (!isRecord(policy) || !['maximize_parallel','balanced','serial'].includes(policy.strategy))
@@ -267,6 +301,7 @@ export function routing(c: Config) {
     if (lane.gemini_home) lane.gemini_home = resolve(c.root,lane.gemini_home);
   }
   return {active_mode:raw.active_mode, modes:raw.modes, roles:mode.roles, lanes, dispatch_policy:raw.dispatch_policy,
+    workflow_profiles:raw.workflow_profiles,
     root_dir:resolve(c.root,raw.root_dir ?? '.'), model_catalog_path:resolve(c.root,raw.model_catalog_path ?? layout.catalog),
     orca_serve:c.orca_serve};
 }

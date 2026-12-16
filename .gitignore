@@ -52,4 +52,5 @@ credentials.json
 *.secret
 .npmrc
 .ssh/
+/config/projects/*.local.json
 !/.env.example

@@ -2,28 +2,38 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { retryOutbox } from '../channels/base.js';
-import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode } from './config.js';
+import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode, type WorkflowTrack } from './config.js';
 import { hasTable, openDb } from './db.js';
 import { auditDream, listRules, reviewRule, ruleStatuses } from './memory-rules.js';
 import { planParallelTasks, validateParallelPlan } from './parallel-plan.js';
+import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
+import { clearI18nKeys, computeDevMetrics, listLedger } from './release-ledger.js';
 import { runDream } from '../prechecks/nightly-dreaming.js';
-import { createWorkflow, devEvents, devStatus, devWhy, dispatchStep, fastForwardWorkflow, reconcileDispatch, settleDispatch,
-  waiveWorkflow, workerSteps } from './dev-flow.js';
+import { approveRelease, createWorkflow, devEvents, devStatus, devWhy, dispatchStep, fastForwardWorkflow, prepareRelease,
+  reconcileDispatch, settleDispatch, waiveWorkflow, workerSteps } from './dev-flow.js';
 
 const string = { type: 'string' } as const;
 const flag = { type: 'boolean' } as const;
+const csvList = (raw: string | undefined) => raw === undefined ? undefined : raw.split(',').map(s => s.trim()).filter(Boolean);
 const devOptions = {
   'dev-create': { title: string, repo: string, 'base-branch': string, baseline: string, scene: string,
-    'dont-do': string, 'skip-research': flag, 'exempt-review': flag, 'require-verify': flag },
+    'dont-do': string, 'skip-research': flag, 'exempt-review': flag, 'require-verify': flag,
+    track: string, project: string, 'source-branch': string, 'require-approval': flag },
   'dev-dispatch': { step: string, spec: string, 'spec-file': string, size: string, worktree: string,
-    on: string, 'repo-selector': string, 'dry-run': flag },
-  'dev-settle': { outcome: string, commit: string, verdict: string, verify: string, evidence: string, by: string, summary: string, error: string },
+    on: string, 'repo-selector': string, 'dry-run': flag, lane: string, wave: string, 'verify-mode': string },
+  'dev-settle': { outcome: string, commit: string, verdict: string, verify: string, evidence: string, by: string, summary: string, error: string,
+    'changed-files': string, 'pending-i18n': string, 'skipped-checks': string, 'data-ops': string },
   'dev-reconcile': { 'orca-dispatch': string, 'orca-task': string, abandon: flag, reason: string },
   'dev-waive': { reason: string, by: string },
   'dev-ff': {},
   'dev-status': { json: flag },
   'dev-why': { json: flag },
-  'dev-events': { workflow: string, after: string, follow: flag }
+  'dev-events': { workflow: string, after: string, follow: flag },
+  'release-prepare': { project: string, branch: string, repo: string, 'base-branch': string, baseline: string, title: string },
+  'release-ledger': { project: string, branch: string, status: string, json: flag },
+  'release-clear-i18n': { project: string, branch: string, keys: string, 'review-ref': string, by: string },
+  'release-approve': { by: string, note: string, rollback: string },
+  'dev-metrics': { project: string, track: string, limit: string, json: flag }
 };
 type DevAction = keyof typeof devOptions;
 const dreamOptions = {
@@ -85,7 +95,7 @@ async function runDevCli(action: DevAction) {
     args: process.argv.slice(3), allowPositionals: true, options
   });
   const id = positionals[0] ?? '';
-  const takesId = ['dev-dispatch', 'dev-settle', 'dev-reconcile', 'dev-waive', 'dev-ff', 'dev-why'].includes(action);
+  const takesId = ['dev-dispatch', 'dev-settle', 'dev-reconcile', 'dev-waive', 'dev-ff', 'dev-why', 'release-approve'].includes(action);
   if (positionals.length !== Number(takesId) || (takesId && !id.trim()))
     throw Error(takesId ? `${action} 需要一个 ID` : `${action} 不接受位置参数`);
   const value = (name: string) => {
@@ -94,23 +104,36 @@ async function runDevCli(action: DevAction) {
   };
   const c = config(value('config'));
   const dryRun = values['dry-run'] === true;
-  const db = openDb(c.state_db,dryRun || ['dev-status','dev-why','dev-events'].includes(action),undefined,c.patrol.target_name);
+  const readOnlyAction = dryRun || ['dev-status','dev-why','dev-events','release-ledger','dev-metrics'].includes(action);
+  const db = openDb(c.state_db,readOnlyAction,undefined,c.patrol.target_name);
   try {
     switch (action) {
-      case 'dev-create':
+      case 'dev-create': {
+        const trackRaw = value('track');
+        if (trackRaw !== undefined && trackRaw !== 'iter' && trackRaw !== 'release')
+          throw Error('--track 必须为 iter 或 release');
         return json(await createWorkflow(db, { title: value('title') ?? '', repo: value('repo') ?? '',
           baseBranch: value('base-branch'), baseline: value('baseline'), scene: value('scene'), dontDo: value('dont-do'),
-          skipResearch: values['skip-research'] === true, exemptReview: values['exempt-review'] === true,
-          requireVerify: values['require-verify'] === true }, c));
+          skipResearch: values['skip-research'] === true,
+          exemptReview: values['exempt-review'] === true ? true : undefined,
+          requireVerify: values['require-verify'] === true,
+          track: trackRaw as WorkflowTrack | undefined, project: value('project'),
+          sourceBranch: value('source-branch'), requireApproval: values['require-approval'] === true }, c));
+      }
       case 'dev-dispatch': {
         const step = workerSteps.find(step => step === value('step'));
-        if (!step) throw Error('--step 需要 research、implement、review 或 rework');
+        if (!step) throw Error('--step 需要 research、implement、integrate、review 或 rework');
         const size = value('size') ?? 'default';
         if (size !== 'default' && size !== 'small') throw Error('未知任务规模：' + size);
+        const verifyMode = value('verify-mode');
+        if (verifyMode !== undefined && verifyMode !== 'scoped' && verifyMode !== 'full' && verifyMode !== 'smoke')
+          throw Error('--verify-mode 必须为 scoped、full 或 smoke');
         const specFile = value('spec-file');
         const spec = value('spec');
         if (specFile !== undefined && spec !== undefined) throw Error('--spec 与 --spec-file 只能指定一个');
         return json(dispatchStep(db, c, id, { step, size, dryRun,
+          laneKey: value('lane'), wave: value('wave') === undefined ? undefined : natural(value('wave')!, '--wave', 1),
+          verifyMode,
           spec: specFile === undefined ? spec : readFileSync(specFile, 'utf8').replace(/^\uFEFF/, ''),
           worktree: value('worktree'), on: value('on'), repoSelector: value('repo-selector') }));
       }
@@ -121,7 +144,9 @@ async function runDevCli(action: DevAction) {
         if (verdict !== undefined && verdict !== 'approved' && verdict !== 'rejected')
           throw Error('--verdict 需要 approved 或 rejected');
         return json(settleDispatch(db, c, natural(id, '派单 ID', 1), { outcome, verdict, commit: value('commit'),
-          verify: value('verify'), evidence: value('evidence'), by: value('by'), summary: value('summary'), error: value('error') }));
+          verify: value('verify'), evidence: value('evidence'), by: value('by'), summary: value('summary'), error: value('error'),
+          changedFiles: csvList(value('changed-files')), pendingI18n: csvList(value('pending-i18n')),
+          skippedChecks: csvList(value('skipped-checks')), dataOps: value('data-ops') }));
       }
       case 'dev-reconcile': return json(reconcileDispatch(db, c, natural(id, '派单 ID', 1), {
         orcaDispatch: value('orca-dispatch'), orcaTask: value('orca-task'), abandon: values.abandon === true, reason: value('reason')
@@ -157,6 +182,36 @@ async function runDevCli(action: DevAction) {
         }
         return;
       }
+      case 'release-prepare':
+        return json(await prepareRelease(db, c, {
+          project: value('project') ?? '', branch: value('branch') ?? '', repo: value('repo') ?? '',
+          baseBranch: value('base-branch'), baseline: value('baseline'), title: value('title')
+        }));
+      case 'release-ledger': {
+        const st = value('status') ?? 'open';
+        if (!['open', 'released', 'dropped', 'all'].includes(st)) throw Error('未知账本状态：' + st);
+        const summary = listLedger(db, {
+          projectName: value('project') ?? '', branch: value('branch'),
+          status: st as 'open' | 'released' | 'dropped' | 'all'
+        });
+        return json(summary);
+      }
+      case 'release-clear-i18n':
+        return json(clearI18nKeys(db, {
+          projectName: value('project') ?? '', branch: value('branch') ?? '',
+          keys: csvList(value('keys')) ?? [], reviewRef: value('review-ref') ?? '', reviewedBy: value('by') ?? ''
+        }));
+      case 'release-approve':
+        return json(approveRelease(db, c, id, {
+          by: value('by') ?? '', note: value('note') ?? '', rollbackSha: value('rollback')
+        }));
+      case 'dev-metrics': {
+        const trackRaw = value('track');
+        if (trackRaw !== undefined && trackRaw !== 'iter' && trackRaw !== 'release')
+          throw Error('--track 必须为 iter 或 release');
+        const limit = value('limit') === undefined ? 10 : natural(value('limit')!, '--limit', 1);
+        return json(computeDevMetrics(db, { projectName: value('project'), track: trackRaw as WorkflowTrack | undefined, limit }));
+      }
       case 'dev-events': {
         let after = natural(value('after') ?? '0', '--after');
         const controller = new AbortController();
@@ -187,6 +242,7 @@ if (action === '--help' || action === '-h' || action === 'help') {
     'init-db | status | show-routing | print-env [--json]',
     'resolve-role <角色> [--size default|small]',
     'plan-parallel (--file <路径> | --json <文本> | -) [--check]',
+    'iter-verify-plan --project <项目> --files <文件1,文件2>',
     'set-mode <模式>',
     'show-agy-auth | set-agy-auth <isolated|native>',
     'list-outbox | retry-outbox <通知ID> | replay-outbox <通知ID>',
@@ -204,6 +260,20 @@ else if (action && Object.hasOwn(devOptions, action)) {
 else if (action && Object.hasOwn(dreamOptions, action)) {
   try { runDreamCli(action as DreamAction); }
   catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}
+else if (action === 'iter-verify-plan') {
+  try {
+    const { values } = parseArgs({
+      args: process.argv.slice(3),
+      options: { project: string, files: string, config: string }
+    });
+    const c = config(values.config);
+    const profile = loadProjectProfile(c.root, values.project ?? '');
+    json(resolveIterVerification(profile, csvList(values.files) ?? []));
+  } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   }

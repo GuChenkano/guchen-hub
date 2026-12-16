@@ -106,6 +106,28 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
     CREATE UNIQUE INDEX IF NOT EXISTS memory_rules_active ON memory_rules(rule_key) WHERE status='approved';
     CREATE TABLE IF NOT EXISTS dreaming_evidence_seen (
       evidence_id TEXT PRIMARY KEY NOT NULL, source_ref TEXT NOT NULL, first_run_id INTEGER NOT NULL REFERENCES dreaming_runs(id));
+    CREATE TABLE IF NOT EXISTS release_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      workflow_id TEXT REFERENCES dev_workflows(id),
+      commit_sha TEXT NOT NULL,
+      changed_files_json TEXT NOT NULL DEFAULT '[]',
+      pending_i18n_keys_json TEXT NOT NULL DEFAULT '[]',
+      skipped_checks_json TEXT NOT NULL DEFAULT '[]',
+      data_ops_note TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','released','dropped')),
+      released_by_workflow_id TEXT REFERENCES dev_workflows(id),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS i18n_review_receipts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      keys_json TEXT NOT NULL,
+      review_ref TEXT NOT NULL,
+      reviewed_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL);
       `);
       addColumns(db, 'timers', {
         kind: "TEXT NOT NULL DEFAULT 'patrol'", catchup_policy: "TEXT NOT NULL DEFAULT 'coalesce'",
@@ -138,7 +160,10 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
         SELECT sampled_at,status,occurrence_id FROM patrol_runs WHERE target_name=? ORDER BY id DESC LIMIT 1)
         WHERE name=? AND last_occurrence_id IS NULL AND EXISTS(SELECT 1 FROM patrol_runs WHERE target_name=?)`).run(targetName,targetName,targetName);
       const previousWorkflowColumns = addColumns(db, 'dev_workflows', {
-        require_verify: 'INTEGER NOT NULL DEFAULT 0', verified_evidence: 'TEXT', approved_by: 'TEXT', waived_by: 'TEXT', orca_env: 'TEXT'
+        require_verify: 'INTEGER NOT NULL DEFAULT 0', verified_evidence: 'TEXT', approved_by: 'TEXT', waived_by: 'TEXT', orca_env: 'TEXT',
+        track: "TEXT NOT NULL DEFAULT 'release'", project_name: 'TEXT', source_branch: 'TEXT',
+        approval_status: "TEXT NOT NULL DEFAULT 'none'", approved_release_by: 'TEXT', approved_release_at: 'INTEGER',
+        approval_note: 'TEXT', rollback_sha: 'TEXT'
       });
       if (!previousWorkflowColumns.has('waived_by')) db.exec(`UPDATE dev_workflows SET reviewed_sha=candidate_sha
         WHERE review_verdict='waived' AND reviewed_sha IS NOT candidate_sha`);
@@ -160,8 +185,11 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
       db.exec('CREATE UNIQUE INDEX IF NOT EXISTS outbox_delivery_id ON outbox(delivery_id)');
       const previousDispatchColumns = addColumns(db, 'dev_dispatches', {
         orca_run_id: 'TEXT', orca_phase: 'TEXT', orca_request_key: 'TEXT', orca_lease_until: 'INTEGER',
-        orca_request_id: 'TEXT', orca_request_on: 'TEXT', read_only_enforcement: 'TEXT'
+        orca_request_id: 'TEXT', orca_request_on: 'TEXT', read_only_enforcement: 'TEXT',
+        wave_index: 'INTEGER NOT NULL DEFAULT 1', lane_key: 'TEXT', verify_mode: 'TEXT'
       });
+      db.exec(`CREATE INDEX IF NOT EXISTS release_ledger_scope ON release_ledger(project_name,branch,status);
+        CREATE INDEX IF NOT EXISTS i18n_receipts_scope ON i18n_review_receipts(project_name,branch);`);
       if (!previousDispatchColumns.has('read_only_enforcement')) db.exec(`UPDATE dev_dispatches SET read_only_enforcement='orca_task_intent'
         WHERE read_only=1 AND step IN ('research','implement','review','rework') AND read_only_enforcement IS NULL`);
     });

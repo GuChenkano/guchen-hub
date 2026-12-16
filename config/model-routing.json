@@ -11,6 +11,28 @@
       "single_target_operation"
     ]
   },
+  "workflow_profiles": {
+    "iter": {
+      "label": "项目开发迭代工作流",
+      "verify_mode": "scoped",
+      "allow_parallel_lanes": true,
+      "single_side_direct_hotdeploy": true,
+      "skip_wave2_retest": true,
+      "defer_i18n_review": true,
+      "defer_code_review": true,
+      "require_approval_gate": false
+    },
+    "release": {
+      "label": "完整上线发布工作流",
+      "verify_mode": "full",
+      "allow_parallel_lanes": true,
+      "single_side_direct_hotdeploy": false,
+      "skip_wave2_retest": false,
+      "defer_i18n_review": false,
+      "defer_code_review": false,
+      "require_approval_gate": true
+    }
+  },
   "lanes": {
     "foreground": {
       "agent": "codex",
@@ -67,6 +89,12 @@
           },
           "lane": "foreground"
         },
+        "integrate": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "foreground"
+        },
         "review": {
           "agent": "codex",
           "model": "gpt-6.2-astra",
@@ -111,6 +139,12 @@
             "default": "high",
             "small": "medium"
           },
+          "lane": "foreground"
+        },
+        "integrate": {
+          "agent": "codex",
+          "model": "gpt-6.3-astra",
+          "effort": "high",
           "lane": "foreground"
         },
         "review": {
@@ -158,6 +192,12 @@
             "small": "medium"
           },
           "lane": "agy"
+        },
+        "integrate": {
+          "agent": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high",
+          "lane": "foreground"
         },
         "review": {
           "agent": "codex",

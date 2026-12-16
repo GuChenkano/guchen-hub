@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { parseEnv } from 'node:util';
 import { readRouting } from '../control-plane/config.js';
 import { PACKAGE_ROOT } from '../control-plane/env.js';
+import { listProjectProfiles } from '../control-plane/project-profile.js';
 
 const commitSubject = /^\[(\d{4})-(\d{2})-(\d{2})\]\[(FEAT|FIX|DOCS|REFACTOR|TEST|PERF|STYLE|CHORE)\] (.+)$/;
 const skippedDirectories = new Set(['.git', 'node_modules', 'dist', '.scratch', 'runtime', 'logs', 'staging']);
@@ -136,12 +137,22 @@ function checkDispatchPolicy(root: string): string[] {
     if (!lstatSync(path, {throwIfNoEntry: false})?.isFile() || !isInside(root, realpathSync(path)))
       return [prefix + '缺少仓库内的路由配置文件'];
     const routing = readRouting(path);
-    const {dispatch_policy, lanes, modes} = routing;
+    const {dispatch_policy, workflow_profiles, lanes, modes} = routing;
     if (!dispatch_policy) violations.push(prefix + '缺少 dispatch_policy');
     else {
       if (dispatch_policy.strategy !== 'maximize_parallel') violations.push(prefix + 'strategy 必须为 maximize_parallel');
       if (!dispatch_policy.forbid_unjustified_serial) violations.push(prefix + 'forbid_unjustified_serial 必须为 true');
       if (dispatch_policy.min_parallel_lanes < 2) violations.push(prefix + 'min_parallel_lanes 必须至少为 2');
+    }
+    if (!workflow_profiles?.iter || !workflow_profiles?.release) {
+      violations.push(prefix + '缺少 workflow_profiles.iter 或 workflow_profiles.release 双轨声明');
+    } else {
+      if (workflow_profiles.iter.verify_mode !== 'scoped') violations.push(prefix + 'workflow_profiles.iter.verify_mode 必须为 scoped');
+      if (workflow_profiles.release.verify_mode !== 'full') violations.push(prefix + 'workflow_profiles.release.verify_mode 必须为 full');
+      if (!workflow_profiles.release.require_approval_gate) violations.push(prefix + 'workflow_profiles.release.require_approval_gate 必须为 true');
+    }
+    for (const [id, mode] of Object.entries(modes)) {
+      if (!Object.hasOwn(mode.roles, 'integrate')) violations.push(prefix + `modes.${id}.roles 缺少 integrate 角色`);
     }
     for (const lane of ['foreground', 'background']) {
       const field = `lanes.${lane}.max_concurrency 必须至少为 2`;
@@ -152,6 +163,8 @@ function checkDispatchPolicy(root: string): string[] {
       }
     }
     violations.push(...checkModelCatalog(root, routing));
+    try { listProjectProfiles(root); }
+    catch (error) { violations.push('E4 config/projects/：' + (error instanceof Error ? error.message : '项目画像无效')); }
   } catch (error) {
     violations.push(prefix + (error instanceof Error ? error.message : '路由配置无效'));
   }
@@ -177,6 +190,7 @@ export function checkRepo(root: string): string[] {
     if (!info) continue;
     const name = basename(file);
     if ((file !== '.env.example' && sensitiveFilename.test(name)) ||
+        /^config\/projects\/[^/]+\.local\.json$/i.test(file) ||
         (/^memory\/(?:inbox|dreaming-drafts)\//.test(file) && name !== '.gitkeep')) {
       violations.push(`E2a 禁止跟踪敏感或运行态文件：${file}`);
     }

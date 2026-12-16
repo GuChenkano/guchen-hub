@@ -5,16 +5,19 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { DatabaseSync } from 'node:sqlite';
 import { createChannelRegistry } from '../channels/base.js';
-import { cleanEnv, config, resolveRole, routing, type Config, type ReadOnlyEnforcement } from './config.js';
+import { cleanEnv, config, resolveRole, routing, type Config, type ReadOnlyEnforcement, type WorkflowTrack } from './config.js';
 import { transaction } from './db.js';
+import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
 import { acquireProcessLock, ProcessLockBusyError, withProcessLock } from './process-lock.js';
+import { listLedger, markLedgerReleased, recordLedgerEntry } from './release-ledger.js';
 import { guardPath } from '../tools/build-lane-guard.js';
 
-export const workerSteps = ['research', 'implement', 'review', 'rework'] as const;
+export const workerSteps = ['research', 'implement', 'integrate', 'review', 'rework'] as const;
 type WorkerStep = typeof workerSteps[number];
 type Stage = WorkerStep | 'accepted' | 'ready_to_ff' | 'awaiting_decision' | 'paused' | 'done' | 'cancelled';
 type Verdict = 'pending' | 'approved' | 'rejected' | 'waived' | 'exempt';
-type EventKind = 'created' | 'dispatched' | 'settled' | 'reconciled' | 'waived' | 'fast_forward_intent' |
+type ApprovalStatus = 'none' | 'pending' | 'approved' | 'rejected';
+type EventKind = 'created' | 'dispatched' | 'settled' | 'reconciled' | 'waived' | 'approved_release' | 'fast_forward_intent' |
   'fast_forwarded' | 'paused' | 'blocked' | 'cancelled';
 type Outcome = 'succeeded' | 'failed';
 type Detail = Record<string, unknown>;
@@ -23,6 +26,9 @@ type Route = ReturnType<typeof resolveRole>;
 interface Workflow {
   id: string; title: string; repo_path: string; base_branch: string; baseline_sha: string;
   scene: string; dont_do: string; skip_research: number; exempt_review: number; orca_run_id: string | null; orca_env: string | null;
+  track: WorkflowTrack; project_name: string | null; source_branch: string | null;
+  approval_status: ApprovalStatus; approved_release_by: string | null; approved_release_at: number | null;
+  approval_note: string | null; rollback_sha: string | null;
   stage: Stage; rework_count: number; candidate_sha: string | null; verified_sha: string | null;
   verify_summary: string | null; review_verdict: Verdict; reviewed_sha: string | null; waive_reason: string | null;
   require_verify: number; verified_evidence: string | null; approved_by: string | null; waived_by: string | null;
@@ -34,6 +40,7 @@ interface Dispatch {
   read_only_enforcement: ReadOnlyEnforcement | null;
   orca_run_id?: string | null; orca_phase?: string | null; orca_request_key?: string | null; orca_lease_until?: number | null;
   orca_request_id?: string | null; orca_request_on?: string | null;
+  wave_index?: number; lane_key?: string | null; verify_mode?: string | null;
   depends_on_task_id: string | null; target_sha: string | null; status: Outcome | 'running' | 'paused';
   summary: string | null; error_text: string | null; started_at: number; finished_at: number | null;
 }
@@ -49,15 +56,20 @@ interface CreateOptions {
   title: string; repo: string; baseBranch?: string | undefined; baseline?: string | undefined;
   scene?: string | undefined; dontDo?: string | undefined; skipResearch?: boolean | undefined;
   exemptReview?: boolean | undefined; requireVerify?: boolean | undefined;
+  track?: WorkflowTrack | undefined; project?: string | undefined; sourceBranch?: string | undefined;
+  requireApproval?: boolean | undefined;
 }
 interface DispatchOptions {
   step: WorkerStep; spec?: string | undefined; size?: 'default' | 'small'; worktree?: string | undefined;
   on?: string | undefined; repoSelector?: string | undefined; dryRun?: boolean | undefined;
+  laneKey?: string | undefined; wave?: number | undefined; verifyMode?: 'scoped' | 'full' | 'smoke' | undefined;
 }
 interface SettleOptions {
   outcome: Outcome; commit?: string | undefined; verdict?: 'approved' | 'rejected' | undefined;
   verify?: string | undefined; summary?: string | undefined; error?: string | undefined;
   evidence?: string | undefined; by?: string | undefined;
+  changedFiles?: string[] | undefined; pendingI18n?: string[] | undefined;
+  skippedChecks?: string[] | undefined; dataOps?: string | undefined;
 }
 interface OrcaCommand { executable: string; args: string[]; stdin?: string }
 export interface OrcaRunner {
@@ -87,15 +99,24 @@ function latestDispatch(db: DatabaseSync, id: string) {
   return row as unknown as Dispatch | undefined;
 }
 
-function requireIdle(db: DatabaseSync, w: Workflow, resume = 0) {
+function requireIdle(db: DatabaseSync, w: Workflow, resume = 0,
+  parallel?: { step: WorkerStep; laneKey?: string | undefined }) {
   if (w.stage === 'done' || w.stage === 'cancelled') throw Error(`工单 ${w.id} 已结案`);
-  const active = db.prepare(`SELECT id, step, orca_dispatch_id, orca_task_id FROM dev_dispatches
-    WHERE workflow_id=? AND id<>? AND status IN ('running','paused') ORDER BY id LIMIT 1`).get(w.id, resume);
-  if (active) {
-    const orca = active.orca_dispatch_id ? `（Orca ${active.orca_dispatch_id}）` : '';
-    const action = active.step === 'fast_forward' ? `dev-ff ${w.id}` :
-      `${active.orca_dispatch_id && !needsOrcaTask(active.step, active.orca_task_id) ? 'dev-settle' : 'dev-reconcile'} ${active.id}`;
-    throw Error(`工单 ${w.id} 有未结算派单 #${active.id}${orca}，请核对后执行 ${action}`);
+  const activeRows = db.prepare(`SELECT id, step, lane_key, orca_dispatch_id, orca_task_id FROM dev_dispatches
+    WHERE workflow_id=? AND id<>? AND status IN ('running','paused') ORDER BY id`).all(w.id, resume) as unknown as Array<{
+    id: number; step: string; lane_key: string | null; orca_dispatch_id: string | null; orca_task_id: string | null;
+  }>;
+  if (!activeRows.length) return;
+  const allowParallelLane = w.track === 'iter' && parallel?.laneKey &&
+    (parallel.step === 'research' || parallel.step === 'implement');
+  const blocking = allowParallelLane
+    ? activeRows.find(row => row.step !== parallel.step || !row.lane_key || row.lane_key === parallel.laneKey)
+    : activeRows[0];
+  if (blocking) {
+    const orca = blocking.orca_dispatch_id ? `（Orca ${blocking.orca_dispatch_id}）` : '';
+    const action = blocking.step === 'fast_forward' ? `dev-ff ${w.id}` :
+      `${blocking.orca_dispatch_id && !needsOrcaTask(blocking.step, blocking.orca_task_id) ? 'dev-settle' : 'dev-reconcile'} ${blocking.id}`;
+    throw Error(`工单 ${w.id} 有未结算派单 #${blocking.id}${orca}，请核对后执行 ${action}`);
   }
 }
 
@@ -114,9 +135,12 @@ function move(db: DatabaseSync, c: Config, w: Workflow, at: number, stage: Stage
   const next = { ...w, blocker_note: null, ...changes };
   const progressed = kind !== 'blocked' || stage !== w.stage;
   db.prepare(`UPDATE dev_workflows SET stage=?,rework_count=?,candidate_sha=?,verified_sha=?,verify_summary=?,
-    verified_evidence=?,review_verdict=?,reviewed_sha=?,approved_by=?,waive_reason=?,waived_by=?,orca_run_id=?,blocker_note=?,last_progress_at=?,last_progress=?,
-    updated_at=? WHERE id=?`).run(stage, next.rework_count, next.candidate_sha, next.verified_sha, next.verify_summary,
-    next.verified_evidence, next.review_verdict, next.reviewed_sha, next.approved_by, next.waive_reason, next.waived_by, next.orca_run_id, next.blocker_note,
+    verified_evidence=?,review_verdict=?,reviewed_sha=?,approved_by=?,waive_reason=?,waived_by=?,orca_run_id=?,blocker_note=?,
+    approval_status=?,approved_release_by=?,approved_release_at=?,approval_note=?,rollback_sha=?,
+    last_progress_at=?,last_progress=?,updated_at=? WHERE id=?`).run(stage, next.rework_count, next.candidate_sha,
+    next.verified_sha, next.verify_summary, next.verified_evidence, next.review_verdict, next.reviewed_sha, next.approved_by,
+    next.waive_reason, next.waived_by, next.orca_run_id, next.blocker_note, next.approval_status ?? 'none',
+    next.approved_release_by ?? null, next.approved_release_at ?? null, next.approval_note ?? null, next.rollback_sha ?? null,
     progressed ? at : w.last_progress_at, progressed ? reason : w.last_progress, at, w.id);
   const seq = event(db, w.id, at, kind, w.stage, stage, reason, detail);
   if ((!notifyWhenUnchanged && stage === w.stage) || !['awaiting_decision', 'paused', 'done'].includes(stage)) return false;
@@ -239,16 +263,28 @@ export async function createWorkflow(db: DatabaseSync, options: CreateOptions, c
   await git(c, repo, 'check-ref-format', `refs/heads/${branch}`);
   const revision = options.baseline === undefined ? 'HEAD' : required(options.baseline, '基线');
   const baseline = await git(c, repo, 'rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`);
+  const track: WorkflowTrack = options.track ?? 'release';
+  if (track !== 'iter' && track !== 'release') throw Error('未知工作流轨道：' + String(track));
+  const projectName = options.project?.trim() || null;
+  if (projectName) loadProjectProfile(c.root, projectName);
+  const sourceBranch = options.sourceBranch?.trim() || (track === 'iter' ? branch : null);
+  const exemptReview = options.exemptReview ?? (track === 'iter');
+  const approvalStatus: ApprovalStatus = options.requireApproval === true ? 'pending' : 'none';
   return transaction(db, () => {
     const next = db.prepare('SELECT coalesce(max(CAST(substr(id,2) AS INTEGER)),0)+1 AS n FROM dev_workflows').get()!;
     const id = `W${next.n}`;
     const now = Date.now();
     const reason = '工单已受理';
     db.prepare(`INSERT INTO dev_workflows(id,title,repo_path,base_branch,baseline_sha,scene,dont_do,skip_research,
-      exempt_review,require_verify,stage,last_progress_at,last_progress,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      exempt_review,require_verify,track,project_name,source_branch,approval_status,stage,last_progress_at,last_progress,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, title, repo, branch, baseline, options.scene?.trim() || '内部工具', options.dontDo?.trim() ?? '',
-        Number(options.skipResearch === true), Number(options.exemptReview === true), Number(options.requireVerify === true), 'accepted', now, reason, now, now);
-    event(db, id, now, 'created', null, 'accepted', reason, { baseline_sha: baseline, base_branch: branch, require_verify: options.requireVerify === true });
+        Number(options.skipResearch === true), Number(exemptReview === true), Number(options.requireVerify === true),
+        track, projectName, sourceBranch, approvalStatus, 'accepted', now, reason, now, now);
+    event(db, id, now, 'created', null, 'accepted', reason, {
+      baseline_sha: baseline, base_branch: branch, require_verify: options.requireVerify === true,
+      track, project_name: projectName, source_branch: sourceBranch, approval_status: approvalStatus
+    });
     return workflow(db, id);
   });
 }
@@ -274,21 +310,29 @@ function dependency(db: DatabaseSync, c: Config, w: Workflow, step: WorkerStep) 
   }
   switch (step) {
     case 'research':
-      if (w.stage !== 'accepted' || w.skip_research) throw Error('当前阶段不允许调研');
+      if (w.stage !== 'accepted' && !(w.track === 'iter' && w.stage === 'research')) throw Error('当前阶段不允许调研');
+      if (w.skip_research) throw Error('当前阶段不允许调研');
       break;
     case 'implement': {
       if (w.stage === 'paused' || (w.stage === 'accepted' && w.skip_research)) break;
+      if (w.track === 'iter' && w.stage === 'implement') break;
       const previous = latestDispatch(db, w.id);
       if (w.stage !== 'research' || previous?.step !== 'research' || previous.status !== 'succeeded')
         throw Error('实施须在调研成功后开始');
       break;
+    }
+    case 'integrate': {
+      const previous = db.prepare(`SELECT orca_task_id FROM dev_dispatches
+        WHERE workflow_id=? AND step IN ('implement','rework') AND status='succeeded' ORDER BY id DESC LIMIT 1`).get(w.id);
+      if (!w.candidate_sha || !previous) throw Error('合流热更需要已成功结算的实施任务及候选 SHA');
+      return previous.orca_task_id ? String(previous.orca_task_id) : null;
     }
     case 'review': {
       if (w.stage === 'awaiting_decision') throw Error('当前候选需先完成显式裁决');
       if (w.stage === 'review' && w.review_verdict === 'rejected' && w.reviewed_sha === w.candidate_sha)
         throw Error('审查已驳回当前候选，请先完成返修');
       const previous = db.prepare(`SELECT orca_task_id FROM dev_dispatches
-        WHERE workflow_id=? AND step IN ('implement','rework') AND status='succeeded' ORDER BY id DESC LIMIT 1`).get(w.id);
+        WHERE workflow_id=? AND step IN ('implement','integrate','rework') AND status='succeeded' ORDER BY id DESC LIMIT 1`).get(w.id);
       if (!w.candidate_sha || !previous?.orca_task_id) throw Error('审查需要已成功结算的实施或返修任务及候选 SHA');
       return String(previous.orca_task_id);
     }
@@ -301,19 +345,32 @@ function dependency(db: DatabaseSync, c: Config, w: Workflow, step: WorkerStep) 
 function taskSpec(c: Config, w: Workflow, step: WorkerStep, route: Route, body: string | undefined) {
   const header = [
     `# ${w.id} · ${w.title}`,
-    `步骤：${step}。模式：${route.label} (${route.active_mode})。角色：${route.role}。`,
+    `轨道：${w.track === 'iter' ? '项目开发迭代工作流 (iter)' : '完整上线发布工作流 (release)'}。步骤：${step}。模式：${route.label} (${route.active_mode})。角色：${route.role}。`,
     `场景级别：${w.scene}`,
     `不做清单：${w.dont_do || '按工单范围执行'}`,
     `基线：${w.base_branch} @ ${w.baseline_sha}`
   ];
+  if (w.track === 'iter') {
+    header.push('迭代轨约束：仅验证本次开发改动范围（scoped_verify），禁止全套截图与无关回归；四语仅保键数一致并自动记账，留待发布轨统一终审。');
+  } else if (w.project_name) {
+    header.push('发布轨约束：执行完整大测试（full_verify）与全 diff 独立审查，未清零账本与未获人工授权前严禁合入主干、推送或部署生产。');
+  }
+  if (w.project_name) {
+    try {
+      const profile = loadProjectProfile(c.root, w.project_name);
+      const { max_builds_per_iter, reuse_data_volume, protected_branches, forbidden_commands } = profile.safety_rules;
+      header.push(`项目红线(${profile.name})：最多构建 ${max_builds_per_iter} 次；复用数据卷=${reuse_data_volume}；保护分支=${protected_branches.join(',')}；禁令=${forbidden_commands.join(' / ') || '无'}。`);
+    } catch { /* Profile lookup is optional for custom workspaces without project profiles. */ }
+  }
   if (route.read_only) header.push('只读任务。请保留工作树与运行环境原状。');
+  if (step === 'integrate') header.push('轻量合流热更步骤：仅做合并、清理临时工作树、构建/热更与改动接口冒烟，不重复运行 Wave 1 已通过的测试。');
   if (step === 'review') header.push(
     `独立审查范围：${w.baseline_sha}..${w.candidate_sha}`,
     '阻塞项限于四类。实际功能缺陷。当前场景可触发的泄露、越权或破坏。违反约定契约或破坏既有功能。核心改动缺少必要验证。',
     '回报针对该 SHA 的 approved 或 rejected 结论及证据。'
   );
   if (step === 'rework') header.push(`返修第 ${w.rework_count + 1}/${c.dev_flow.max_rework} 轮。审查候选：${w.candidate_sha}`);
-  if (step === 'implement' || step === 'rework') header.push('回报完整候选提交 SHA 和验证结果。');
+  if (step === 'implement' || step === 'integrate' || step === 'rework') header.push('回报完整候选提交 SHA 和验证结果。');
   header.push('用本次任务及派单 ID 发出 worker_done 回执。');
   return [...header, '', body].join('\n');
 }
@@ -402,11 +459,13 @@ function findOrcaId(result: Detail, kind: 'run' | 'task' | 'dispatch') {
 }
 
 function reserve(db: DatabaseSync, id: string, step: Dispatch['step'], route: Pick<Route,
-  'role' | 'active_mode' | 'model' | 'effort' | 'read_only'>, depends: string | null, target: string | null, at: number) {
+  'role' | 'active_mode' | 'model' | 'effort' | 'read_only'>, depends: string | null, target: string | null, at: number,
+  meta?: { wave?: number | undefined; laneKey?: string | undefined; verifyMode?: string | undefined }) {
   return Number(db.prepare(`INSERT INTO dev_dispatches(workflow_id,step,role,mode,model,effort,read_only,read_only_enforcement,
-    depends_on_task_id,target_sha,status,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,'running',?)`)
+    depends_on_task_id,target_sha,status,started_at,wave_index,lane_key,verify_mode) VALUES(?,?,?,?,?,?,?,?,?,?,'running',?,?,?,?)`)
     .run(id, step, route.role, route.active_mode, route.model, route.effort, Number(route.read_only),
-      route.read_only ? 'orca_task_intent' : null, depends, target, at)
+      route.read_only ? 'orca_task_intent' : null, depends, target, at,
+      meta?.wave ?? 1, meta?.laneKey ?? null, meta?.verifyMode ?? null)
     .lastInsertRowid);
 }
 
@@ -429,12 +488,14 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
   if (!workerSteps.includes(step)) throw Error(`未知派单步骤：${step}`);
   const prepare = () => {
     const w = workflow(db, id);
-    requireIdle(db, w);
+    requireIdle(db, w, 0, { step, laneKey: options.laneKey });
     const environment = orcaEnvironment(c, w, latestDispatch(db,id));
     const depends = dependency(db, c, w, step);
     if (step === 'rework' && w.rework_count >= c.dev_flow.max_rework) return { w, capped: true as const };
     const route = resolveRole(c, step === 'rework' ? 'implement' : step, size);
+    const verifyMode = options.verifyMode ?? (step === 'integrate' ? 'smoke' : w.track === 'iter' ? 'scoped' : 'full');
     return { w, route, depends, environment, on: options.on, target: step === 'review' ? w.candidate_sha : null,
+      wave: options.wave ?? 1, laneKey: options.laneKey, verifyMode,
       commands: orcaCommands(c, environment, w, route, options, depends), capped: false as const };
   };
   if (dryRun) {
@@ -460,7 +521,8 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
 
 function launchDispatch(db: DatabaseSync, c: Config, id: string, step: WorkerStep,
   prepare: () => { w: Workflow; capped: true } | { w: Workflow; route: Route; depends: string | null; environment: string; on: string | undefined;
-    target: string | null; commands: ReturnType<typeof orcaCommands>; capped: false }, runner: OrcaRunner) {
+    target: string | null; wave: number; laneKey: string | undefined; verifyMode: string;
+    commands: ReturnType<typeof orcaCommands>; capped: false }, runner: OrcaRunner) {
   const started = transaction(db, () => {
     const p = prepare();
     const now = Date.now();
@@ -468,7 +530,9 @@ function launchDispatch(db: DatabaseSync, c: Config, id: string, step: WorkerSte
       cappedReason(c), { step, rework_count: p.w.rework_count }, { blocker_note: cappedReason(c) }) };
     // Reserve the environment before run-create can take effect remotely.
     db.prepare('UPDATE dev_workflows SET orca_env=? WHERE id=? AND orca_env IS NULL').run(p.environment,id);
-    const dispatchId = reserve(db, id, step, p.route, p.depends, p.target, now);
+    const dispatchId = reserve(db, id, step, p.route, p.depends, p.target, now, {
+      wave: p.wave, laneKey: p.laneKey, verifyMode: p.verifyMode
+    });
     const key = `${id}/dispatch-${dispatchId}`;
     const lease = now + orcaLease;
     db.prepare(`UPDATE dev_dispatches SET orca_run_id=?,orca_phase='reserved',orca_request_key=?,orca_lease_until=? WHERE id=?`)
@@ -714,8 +778,12 @@ function needsVerification(w: Workflow) {
   return w.require_verify === 1 && w.verified_sha !== w.candidate_sha;
 }
 
+function needsReleaseApproval(w: Workflow) {
+  return w.approval_status === 'pending' || w.approval_status === 'rejected';
+}
+
 function allowsFastForward(w: Workflow) {
-  return !!w.candidate_sha && !needsVerification(w) && (w.review_verdict === 'exempt' ||
+  return !!w.candidate_sha && !needsVerification(w) && !needsReleaseApproval(w) && (w.review_verdict === 'exempt' ||
     (['approved', 'waived'].includes(w.review_verdict) && w.reviewed_sha === w.candidate_sha));
 }
 
@@ -745,7 +813,7 @@ export function settleDispatch(db: DatabaseSync, c: Config, id: number, options:
     let stage = d.status === 'paused' && d.step !== 'fast_forward' ? d.step : w.stage;
     let reason = `${d.step} 派单 #${id} 已结算`;
     const change: Partial<Workflow> = {};
-    if (d.step === 'implement' || d.step === 'rework') {
+    if (d.step === 'implement' || d.step === 'integrate' || d.step === 'rework') {
       const commit = required(options.commit, '候选 SHA').toLowerCase();
       if (!fullSha.test(commit)) throw Error('候选 SHA 必须是完整 Git 提交 SHA');
       if (commit !== w.candidate_sha) {
@@ -753,6 +821,25 @@ export function settleDispatch(db: DatabaseSync, c: Config, id: number, options:
           verified_evidence: null, review_verdict: 'pending', reviewed_sha: null, approved_by: null, waive_reason: null, waived_by: null });
       }
       if (w.exempt_review) change.review_verdict = 'exempt';
+      if (w.track === 'iter' && w.project_name) {
+        let skipped = options.skippedChecks ?? [];
+        if (!skipped.length && options.changedFiles?.length) {
+          try {
+            const plan = resolveIterVerification(loadProjectProfile(c.root, w.project_name), options.changedFiles);
+            skipped = plan.skipped_release_checks;
+          } catch { /* Keep explicit skippedChecks when profile lookup is unavailable. */ }
+        }
+        recordLedgerEntry(db, {
+          projectName: w.project_name,
+          branch: w.source_branch ?? w.base_branch,
+          workflowId: w.id,
+          commitSha: commit,
+          changedFiles: options.changedFiles,
+          pendingI18nKeys: options.pendingI18n,
+          skippedChecks: skipped,
+          dataOpsNote: options.dataOps
+        }, now);
+      }
     } else if (d.step === 'review') {
       if (verdict !== 'approved' && verdict !== 'rejected') throw Error('审查结算需要 approved 或 rejected 裁决');
       if (!d.target_sha || d.target_sha !== w.candidate_sha ||
@@ -783,6 +870,82 @@ export function settleDispatch(db: DatabaseSync, c: Config, id: number, options:
   return db.prepare('SELECT * FROM dev_dispatches WHERE id=?').get(id);
 }
 
+export async function prepareRelease(db: DatabaseSync, c: Config, options: {
+  project: string; branch: string; repo: string; baseBranch?: string | undefined;
+  title?: string | undefined; baseline?: string | undefined;
+}) {
+  const profile = loadProjectProfile(c.root, required(options.project, '项目名称'));
+  const sourceBranch = required(options.branch, '来源开发分支');
+  const baseBranch = options.baseBranch?.trim() || profile.default_base_branch;
+  const ledger = listLedger(db, { projectName: profile.name, branch: sourceBranch, status: 'open' });
+  const title = options.title?.trim() || `发布 ${profile.name} (${sourceBranch} → ${baseBranch})`;
+  const created = await createWorkflow(db, {
+    title,
+    repo: options.repo,
+    baseBranch,
+    baseline: options.baseline,
+    scene: '完整上线发布',
+    dontDo: `严禁跳过全量测试或未授权执行：${profile.safety_rules.forbidden_commands.join(' / ')}`,
+    skipResearch: true,
+    exemptReview: !profile.release_verify.require_code_review,
+    requireVerify: true,
+    track: 'release',
+    project: profile.name,
+    sourceBranch,
+    requireApproval: profile.release_verify.require_explicit_approval
+  }, c);
+  return {
+    workflow: created,
+    profile: { name: profile.name, release_verify: profile.release_verify, safety_rules: profile.safety_rules },
+    ledger
+  };
+}
+
+export function approveRelease(db: DatabaseSync, c: Config, id: string, options: {
+  by: string; note: string; rollbackSha?: string | undefined;
+}) {
+  const by = required(options.by, '审批人');
+  const note = required(options.note, '审批说明');
+  const rollback = options.rollbackSha?.trim().toLowerCase() || null;
+  if (rollback && !fullSha.test(rollback)) throw Error('回滚 SHA 必须是完整 Git 提交 SHA');
+  const notify = transaction(db, () => {
+    const w = workflow(db, id);
+    requireIdle(db, w);
+    if (w.track !== 'release') throw Error('仅完整上线发布轨 (release) 工单支持 release-approve');
+    if (!w.candidate_sha) throw Error('上线审批需要已绑定的候选 SHA');
+    if (needsVerification(w)) throw Error('上线审批前必须先通过全量验证（full_verify）');
+    const reviewReady = w.review_verdict === 'exempt' ||
+      (['approved', 'waived'].includes(w.review_verdict) && w.reviewed_sha === w.candidate_sha);
+    if (!reviewReady) throw Error('上线审批前必须完成绑定当前候选 SHA 的独立审查或显式放行');
+    if (w.project_name) {
+      const profile = loadProjectProfile(c.root, w.project_name);
+      if (profile.release_verify.require_i18n_review) {
+        const ledger = listLedger(db, {
+          projectName: w.project_name,
+          branch: w.source_branch ?? undefined,
+          status: 'open'
+        });
+        if (ledger.pending_i18n_keys.length) {
+          throw Error(`尚有 ${ledger.pending_i18n_keys.length} 个四语键未完成独立审核清零：${ledger.pending_i18n_keys.join(', ')}`);
+        }
+      }
+    }
+    const at = Date.now();
+    const rollbackSha = rollback ?? w.baseline_sha;
+    return move(db, c, w, at, 'ready_to_ff', 'approved_release', `上线审批已通过（${by}）：${note}`, {
+      candidate_sha: w.candidate_sha, by, note, rollback_sha: rollbackSha
+    }, {
+      approval_status: 'approved',
+      approved_release_by: by,
+      approved_release_at: at,
+      approval_note: note,
+      rollback_sha: rollbackSha
+    });
+  });
+  flushNotice(db, c, notify);
+  return workflow(db, id);
+}
+
 export function waiveWorkflow(db: DatabaseSync, c: Config, id: string, input: string, actor?: string) {
   const reason = required(input, '放行理由');
   const by = actor === undefined ? null : required(actor, '操作者');
@@ -791,7 +954,8 @@ export function waiveWorkflow(db: DatabaseSync, c: Config, id: string, input: st
     const w = workflow(db, id);
     requireIdle(db, w);
     if (!w.candidate_sha) throw Error('裁决放行需要候选 SHA');
-    move(db, c, w, Date.now(), needsVerification(w) ? 'review' : 'ready_to_ff', 'waived', reason, { candidate_sha: w.candidate_sha, by },
+    const nextStage: Stage = (needsVerification(w) || needsReleaseApproval(w)) ? 'review' : 'ready_to_ff';
+    move(db, c, w, Date.now(), nextStage, 'waived', reason, { candidate_sha: w.candidate_sha, by },
       { review_verdict: 'waived', reviewed_sha: w.candidate_sha, approved_by: null, waive_reason: reason, waived_by: by });
   });
   return workflow(db, id);
@@ -923,6 +1087,7 @@ async function executeFastForward(db: DatabaseSync, c: Config, id: string, targe
     const previous = db.prepare('SELECT * FROM dev_ff_intents WHERE workflow_id=?').get(id) as unknown as FastForwardIntent | undefined;
     requireIdle(db, w, previous?.dispatch_id);
     if (w.candidate_sha && needsVerification(w)) throw Error('快进需要与候选 SHA 匹配的验证结果');
+    if (needsReleaseApproval(w)) throw Error('发布工单尚未通过人工审批闸门（请先执行 release-approve）');
     if (!w.candidate_sha || !fullSha.test(w.candidate_sha) || !fullSha.test(w.baseline_sha) || !allowsFastForward(w))
       throw Error('快进需要候选 SHA 和绑定该 SHA 的审查通过或显式放行');
     if (w.stage !== 'ready_to_ff' && !(w.stage === 'paused' && latestDispatch(db, id)?.step === 'fast_forward'))
@@ -963,6 +1128,9 @@ async function executeFastForward(db: DatabaseSync, c: Config, id: string, targe
     const now = Date.now();
     const reason = error ?? `${reconciled ? '已对账快进至' : '已快进至'} ${candidate_sha.slice(0, 7)}`;
     complete(db, dispatch_id, error === null ? 'succeeded' : 'failed', now, error === null ? reason : null, error);
+    if (error === null && w.track === 'release' && w.project_name && w.source_branch) {
+      markLedgerReleased(db, { projectName: w.project_name, branch: w.source_branch, releaseWorkflowId: w.id }, now);
+    }
     return move(db, c, w, now, error === null ? 'done' : 'paused', error === null ? 'fast_forwarded' : 'paused',
       reason, { ...intent, reconciled, observed_head: observedHead }, { blocker_note: error }, target instanceof Error);
   });
@@ -1025,9 +1193,12 @@ function nextAction(w: Workflow, d: Dispatch | undefined) {
   switch (w.stage) {
     case 'accepted': return w.skip_research ? '派单 implement' : '派单 research';
     case 'research': return '派单 implement';
-    case 'implement': case 'rework': return '派单 review';
+    case 'implement': case 'integrate': case 'rework':
+      return w.track === 'iter' && w.exempt_review ? (allowsFastForward(w) ? '执行 dev-ff' : '派单 integrate')
+        : needsReleaseApproval(w) ? '等待审批 release-approve' : '派单 review';
     case 'review': return w.review_verdict === 'rejected' ? '派单 rework' :
-      needsVerification(w) ? '派单 review 并在结算时记录当前候选的验证' : '派单 review';
+      needsVerification(w) ? '派单 review 并在结算时记录当前候选的验证' :
+      needsReleaseApproval(w) ? '等待审批 release-approve' : '派单 review';
     case 'ready_to_ff': {
       // The write migration binds the legacy waiver to the existing candidate.
       const legacyWaiver = !Object.hasOwn(w, 'waived_by') && w.review_verdict === 'waived';
@@ -1043,7 +1214,8 @@ export function devStatus(db: DatabaseSync, c: Config, now = Date.now()) {
   const rows = db.prepare('SELECT * FROM dev_workflows ORDER BY CAST(substr(id,2) AS INTEGER)').all() as unknown as Workflow[];
   return rows.map(w => {
     const d = latestDispatch(db, w.id);
-    return { id: w.id, title: w.title, stage: w.stage, rework_count: w.rework_count, rework_limit: c.dev_flow.max_rework,
+    return { id: w.id, title: w.title, track: w.track ?? 'release', project_name: w.project_name ?? null,
+      approval_status: w.approval_status ?? 'none', stage: w.stage, rework_count: w.rework_count, rework_limit: c.dev_flow.max_rework,
       role: d?.role ?? null, mode: d?.mode ?? null, model: d?.model || null, effort: d?.effort || null,
       read_only_enforcement: d?.read_only_enforcement ?? null,
       elapsed_ms: d ? Math.max(0, (d.finished_at ?? now) - d.started_at) : 0, dispatch_id: d?.id ?? null,

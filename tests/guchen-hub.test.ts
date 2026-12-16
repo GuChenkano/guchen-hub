@@ -14,7 +14,9 @@ import { ROOT, config, cleanEnv, laneRouting, routing, type AgyAuthMode } from '
 import { planParallelTasks, validateParallelPlan } from '../dist/control-plane/parallel-plan.js';
 import { serve } from '../dist/control-plane/daemon.js';
 import { openDb } from '../dist/control-plane/db.js';
-import { devWhy, dispatchStep, fastForwardWorkflow, reconcileDispatch, type OrcaRunner } from '../dist/control-plane/dev-flow.js';
+import { devWhy, dispatchStep, fastForwardWorkflow, reconcileDispatch, createWorkflow, settleDispatch, prepareRelease, approveRelease, type OrcaRunner } from '../dist/control-plane/dev-flow.js';
+import { loadProjectProfile, resolveIterVerification } from '../dist/control-plane/project-profile.js';
+import { clearI18nKeys, computeDevMetrics, listLedger } from '../dist/control-plane/release-ledger.js';
 import { acquire, renew, release } from '../dist/control-plane/locks.js';
 import { proxy, project, snapshot, sshArgs, checkIdentityFiles } from '../dist/cred-proxy/server.js';
 import { ChannelRegistry, createChannelRegistry, registerChannel } from '../dist/channels/base.js';
@@ -52,9 +54,12 @@ function rig(t:TestContext, agyAuthMode:AgyAuthMode='isolated', nativeFixture=fa
   const c=config();
   c.agy_auth_mode=agyAuthMode;
   c.patrol.enabled=true;c.patrol.wake_ai_on_anomaly=true;
-  for(const dir of ['config','memory/user-notes','runtime','staging']) mkdirSync(join(root,dir),{recursive:true});
+  for(const dir of ['config','config/projects','memory/user-notes','runtime','staging']) mkdirSync(join(root,dir),{recursive:true});
   copyFileSync(c.routing_config,join(root,'config/model-routing.json'));
   copyFileSync(join(ROOT,'config/model-catalog.json'),join(root,'config/model-catalog.json'));
+  for(const pf of readdirSync(join(ROOT,'config/projects'))) {
+    if (pf.endsWith('.json') && !pf.endsWith('.local.json')) copyFileSync(join(ROOT,'config/projects',pf),join(root,'config/projects',pf));
+  }
   c.root=root; c.state_db=join(root,'runtime/state.sqlite'); c.routing_config=join(root,'config/model-routing.json');
   c.lane_launcher=join(root,'scripts/ps/invoke-lane.ps1'); c.cred_proxy.port=0; c.cred_proxy.mode='fixture';
   const p=join(root,'config/guchen-hub.json');
@@ -4038,4 +4043,169 @@ test('仓库静态检查使用 Git 索引并跳过工作区已删除的文件', 
   assert.deepEqual(checkRepo(root), ['E2a 禁止跟踪敏感或运行态文件：runtime/state.sqlite']);
   rmSync(database);
   assert.deepEqual(checkRepo(root), []);
+});
+
+test('v2 项目画像解析增量验证、单端直通与 i18n 待审标记', t => {
+  const { root, c } = rig(t);
+  const profile = loadProjectProfile(root, 'example-webapp');
+  const feOnly = resolveIterVerification(profile, ['frontend/src/features/FeaturePanel.tsx']);
+  assert.equal(feOnly.verify_mode, 'scoped');
+  assert.equal(feOnly.single_side_direct_hotdeploy, true);
+  assert.equal(feOnly.forbid_screenshots, true);
+  assert.equal(feOnly.tracks_i18n, false);
+  assert.deepEqual(feOnly.browser_checks, ['node tests/e2e/feature_panel_browser.cjs --no-screenshots']);
+  assert.ok(feOnly.skipped_release_checks.some(cmd => cmd.includes('full_regression_browser.cjs')));
+
+  const fullStack = resolveIterVerification(profile, [
+    'frontend/src/features/FeaturePanel.tsx',
+    'frontend/i18n/messages.ts',
+    'backend/service.py'
+  ]);
+  assert.equal(fullStack.single_side_direct_hotdeploy, false);
+  assert.equal(fullStack.tracks_i18n, true);
+
+  // Private *.local.json overrides public profile and is forbidden from being tracked by E2a
+  const localProfile = structuredClone(profile);
+  localProfile.name = 'private-app';
+  writeFileSync(join(root, 'config/projects/private-app.local.json'), JSON.stringify(localProfile));
+  assert.equal(loadProjectProfile(root, 'private-app').name, 'private-app');
+  assert.ok(checkRepo(root).includes('E2a 禁止跟踪敏感或运行态文件：config/projects/private-app.local.json'));
+
+  const redundantIntegrate = validateParallelPlan(c, {
+    track: 'iter',
+    project: 'example-webapp',
+    tasks: [
+      { id: 'fe', role: 'implement', files: ['frontend/src/features/FeaturePanel.tsx'] },
+      { id: 'hot', role: 'integrate', files: ['frontend/src/features/FeaturePanel.tsx'], depends_on: ['fe'] }
+    ]
+  });
+  assert.equal(redundantIntegrate.ok, false);
+  assert.match(redundantIntegrate.violations[0]!, /单端改动应单泳道直通/);
+});
+
+test('v2 双轨状态机：iter 多泳道并发自动记账 → release 强制清零四语与人工审批后快进', async t => {
+  const { root, c, db } = rig(t);
+  const repo = join(root, 'staging/demo-webapp');
+  mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: cleanEnv() });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return r.stdout.trim();
+  };
+  git('init', '-b', 'main');
+  git('config', 'user.name', 'Tester');
+  git('config', 'user.email', 'tester@local');
+  writeFileSync(join(repo, 'app.txt'), 'base\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'base');
+  const baseSha = git('rev-parse', 'HEAD');
+  writeFileSync(join(repo, 'app.txt'), 'iter1\n');
+  git('add', 'app.txt');
+  git('commit', '-m', 'iter1');
+  const iterSha = git('rev-parse', 'HEAD');
+  git('reset', '--hard', baseSha);
+
+  let seq = 0;
+  const fakeOrca: OrcaRunner = ({ args }) => {
+    seq += 1;
+    const sub = args[1];
+    if (sub === 'run-create') return { status: 0, stdout: JSON.stringify({ ok: true, result: { runId: 'run_v2_test' } }), stderr: '' };
+    if (sub === 'task-create') return { status: 0, stdout: JSON.stringify({ ok: true, result: { taskId: `task_${seq}` } }), stderr: '' };
+    if (sub === 'worker-start') return { status: 0, stdout: JSON.stringify({ ok: true, result: { dispatchId: `ctx_${seq}`, state: 'ready' } }), stderr: '' };
+    return { status: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' };
+  };
+
+  // 1. iter track allows parallel frontend & backend lanes on same workflow and records ledger
+  const iterWf = await createWorkflow(db, {
+    title: '迭代开发测试', repo, baseBranch: 'main', baseline: baseSha,
+    skipResearch: true, track: 'iter', project: 'example-webapp', sourceBranch: 'feat/demo-dev'
+  }, c);
+  assert.equal(iterWf.track, 'iter');
+  assert.equal(iterWf.exempt_review, 1);
+
+  const dBe = dispatchStep(db, c, iterWf.id, { step: 'implement', laneKey: 'backend', wave: 1, spec: 'be' }, fakeOrca);
+  const dFe = dispatchStep(db, c, iterWf.id, { step: 'implement', laneKey: 'frontend', wave: 1, spec: 'fe' }, fakeOrca);
+  assert.notEqual(dBe.dispatch_id, dFe.dispatch_id);
+  // Same laneKey while running is still blocked
+  assert.throws(() => dispatchStep(db, c, iterWf.id, { step: 'implement', laneKey: 'frontend', wave: 1, spec: 'dup' }, fakeOrca), /未结算派单/);
+
+  settleDispatch(db, c, dBe.dispatch_id as number, {
+    outcome: 'succeeded', commit: iterSha,
+    changedFiles: ['backend/service.py']
+  });
+  settleDispatch(db, c, dFe.dispatch_id as number, {
+    outcome: 'succeeded', commit: iterSha,
+    changedFiles: ['frontend/src/features/FeaturePanel.tsx', 'frontend/i18n/messages.ts'],
+    pendingI18n: ['feature.periodStrip', 'feature.endDiff'],
+    dataOps: '无需重导数据，复用现有数据卷'
+  });
+
+  // integrate step keeps high effort per user decision
+  const dInt = dispatchStep(db, c, iterWf.id, { step: 'integrate', spec: '合流冒烟' }, fakeOrca);
+  assert.equal(dInt.effort, 'high');
+  settleDispatch(db, c, dInt.dispatch_id as number, { outcome: 'succeeded', commit: iterSha, verify: '回环 200' });
+
+  const openLedger = listLedger(db, { projectName: 'example-webapp', branch: 'feat/demo-dev', status: 'open' });
+  assert.equal(openLedger.open_commits.length, 1);
+  assert.deepEqual(openLedger.pending_i18n_keys.sort(), ['feature.endDiff', 'feature.periodStrip']);
+  assert.ok(openLedger.skipped_checks.length >= 1);
+
+  // 2. release track enforces i18n clearance + code review + full verify + explicit approval gate
+  const prep = await prepareRelease(db, c, { project: 'example-webapp', branch: 'feat/demo-dev', repo, baseBranch: 'main', baseline: baseSha });
+  const relWf = prep.workflow;
+  assert.equal(relWf.track, 'release');
+  assert.equal(relWf.approval_status, 'pending');
+
+  const dRelImpl = dispatchStep(db, c, relWf.id, { step: 'implement', spec: '冻结发布候选' }, fakeOrca);
+  settleDispatch(db, c, dRelImpl.dispatch_id as number, { outcome: 'succeeded', commit: iterSha, verify: '全量回归与单测通过', evidence: 'full-run-ok' });
+  const dRelRev = dispatchStep(db, c, relWf.id, { step: 'review', spec: '全 diff xhigh 审查' }, fakeOrca);
+  assert.equal(dRelRev.effort, 'xhigh');
+  settleDispatch(db, c, dRelRev.dispatch_id as number, { outcome: 'succeeded', verdict: 'approved', commit: iterSha, by: 'reviewer-xhigh' });
+
+  // Blocked before approval gate
+  await assert.rejects(() => fastForwardWorkflow(db, c, relWf.id), /人工审批闸门/);
+  // Blocked before i18n ledger is cleared
+  assert.throws(() => approveRelease(db, c, relWf.id, { by: 'owner', note: '同意上线' }), /四语键未完成独立审核清零/);
+
+  clearI18nKeys(db, {
+    projectName: 'example-webapp', branch: 'feat/demo-dev',
+    keys: ['feature.periodStrip', 'feature.endDiff'],
+    reviewRef: 'review.json#sha256:abc', reviewedBy: 'codex-xhigh'
+  });
+  const approved = approveRelease(db, c, relWf.id, { by: 'owner', note: '同意合入主干' });
+  assert.equal(approved.approval_status, 'approved');
+  assert.equal(approved.rollback_sha, baseSha);
+
+  const doneWf = await fastForwardWorkflow(db, c, relWf.id);
+  assert.equal(doneWf.stage, 'done');
+  assert.equal(git('rev-parse', 'HEAD'), iterSha);
+
+  // Ledger entries marked released
+  const afterLedger = listLedger(db, { projectName: 'example-webapp', branch: 'feat/demo-dev', status: 'open' });
+  assert.equal(afterLedger.open_count, 0);
+
+  // Metrics aggregate both workflows
+  const metrics = computeDevMetrics(db, { projectName: 'example-webapp', limit: 10 });
+  assert.equal(metrics.count, 2);
+});
+
+test('E4 阻止破坏双轨工作流配置、移除 integrate 角色或损坏项目画像', t => {
+  const { root, c } = rig(t);
+  const route = JSON.parse(read(c.routing_config));
+  const checkE4 = () => checkRepo(root).filter(m => m.startsWith('E4 '));
+  assert.deepEqual(checkE4(), []);
+
+  const badProfiles = structuredClone(route);
+  badProfiles.workflow_profiles.release.require_approval_gate = false;
+  writeFileSync(c.routing_config, JSON.stringify(badProfiles));
+  assert.ok(checkE4().some(m => m.includes('require_approval_gate')));
+
+  const missingIntegrate = structuredClone(route);
+  delete missingIntegrate.modes.sprint.roles.integrate;
+  writeFileSync(c.routing_config, JSON.stringify(missingIntegrate));
+  assert.ok(checkE4().some(m => m.includes('integrate')));
+
+  writeFileSync(c.routing_config, JSON.stringify(route));
+  writeFileSync(join(root, 'config/projects/broken.json'), '{"name":"mismatch"}');
+  assert.ok(checkE4().some(m => m.includes('config/projects/')));
 });

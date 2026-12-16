@@ -11,6 +11,7 @@
     "build": "tsc && node dist/tools/build-lane-guard.js",
     "lint": "node dist/tools/check-repo.js",
     "check:commit": "node dist/tools/check-repo.js --commit-msg",
+    "check:isolated": "node dist/tools/check-isolated.js",
     "check": "npm run typecheck && npm run build && npm run lint && npm test",
     "test": "node --test tests/guchen-hub.test.ts",
     "cli": "node dist/control-plane/cli.js",

@@ -1,8 +1,10 @@
 import { resolve } from 'node:path';
-import { type Config, resolveRoutingRole, routing } from './config.js';
+import { type Config, resolveRoutingRole, routing, type WorkflowTrack } from './config.js';
+import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
 
 type Task = {
-  id: string; lane: string; limit: number; readOnly: boolean; paths: string[]; exclusive: string | undefined;
+  id: string; role: string; lane: string; limit: number; readOnly: boolean; rawFiles: string[];
+  paths: string[]; exclusive: string | undefined;
   dependencies: string[]; dependents: Task[]; conflicts: Set<string>;
 };
 type Wave = { tasks: string[]; lanes: Record<string, number>; reasons: string[] };
@@ -38,10 +40,12 @@ function parsePlan(config: Config, input: unknown) {
   for (const item of plan.tasks) {
     const id = text(item?.id, '任务 id');
     if (tasks.has(id)) throw Error('任务 ID 重复：' + id);
-    const role = resolveRoutingRole(route, config.agy_auth_mode, text(item.role, id + '.role'));
-    const paths = [...strings(item.files, id + '.files'), ...strings(item.scopes, id + '.scopes')];
+    const roleName = text(item.role, id + '.role');
+    const role = resolveRoutingRole(route, config.agy_auth_mode, roleName);
+    const rawFiles = strings(item.files, id + '.files');
+    const paths = [...rawFiles, ...strings(item.scopes, id + '.scopes')];
     const task: Task = {
-      id, lane: role.lane, limit: role.max_concurrency, readOnly: role.read_only,
+      id, role: roleName, lane: role.lane, limit: role.max_concurrency, readOnly: role.read_only, rawFiles,
       paths: paths.map(path => normalize(route.root_dir, path)),
       exclusive: item.exclusive_key === undefined ? undefined : text(item.exclusive_key, id + '.exclusive_key'),
       dependencies: strings(item.depends_on, id + '.depends_on'), dependents: [], conflicts: new Set()
@@ -62,7 +66,10 @@ function parsePlan(config: Config, input: unknown) {
     }
   }
   const serialReason = 'serial_reason' in plan ? text(plan.serial_reason, 'serial_reason') : undefined;
-  return {tasks, policy: route.dispatch_policy, serialReason, proposed: 'waves' in plan ? plan.waves : undefined};
+  const track = 'track' in plan && plan.track !== undefined ? text(plan.track, 'track') as WorkflowTrack : undefined;
+  if (track !== undefined && track !== 'iter' && track !== 'release') throw Error('track 必须为 iter 或 release');
+  const project = 'project' in plan && plan.project !== undefined ? text(plan.project, 'project') : undefined;
+  return {tasks, policy: route.dispatch_policy, serialReason, track, project, proposed: 'waves' in plan ? plan.waves : undefined};
 }
 
 function emptyWave(): Wave {
@@ -162,7 +169,24 @@ export function planParallelTasks(config: Config, input: unknown) {
   const plan = parsePlan(config, input);
   const result = schedule(plan.tasks);
   const violations = checkWaves(plan);
-  return {strategy: plan.policy?.strategy ?? 'balanced', ...result, violations, ok: violations.length === 0};
+  let verifyPlan: ReturnType<typeof resolveIterVerification> | undefined;
+  if (plan.track === 'iter' && plan.project) {
+    const profile = loadProjectProfile(config.root, plan.project);
+    const implFiles = [...plan.tasks.values()].filter(t => t.role === 'implement').flatMap(t => t.rawFiles);
+    if (implFiles.length) {
+      verifyPlan = resolveIterVerification(profile, implFiles);
+      const hasIntegrate = [...plan.tasks.values()].some(t => t.role === 'integrate');
+      if (verifyPlan.single_side_direct_hotdeploy && hasIntegrate && !plan.serialReason) {
+        violations.push('iter 轨纯单端改动应单泳道直通热更，无需额外拆分 integrate 波次');
+      }
+    }
+  }
+  return {
+    strategy: plan.policy?.strategy ?? 'balanced',
+    ...(plan.track ? { track: plan.track } : {}),
+    ...(verifyPlan ? { iter_verify: verifyPlan } : {}),
+    ...result, violations, ok: violations.length === 0
+  };
 }
 
 export const validateParallelPlan = planParallelTasks;

@@ -1,0 +1,45 @@
+{
+  "name": "guchen-hub",
+  "default_base_branch": "main",
+  "iter_verify": {
+    "default_commands": [
+      "npm run typecheck",
+      "npm run build",
+      "npm run lint"
+    ],
+    "rules": [
+      {
+        "name": "control-plane-and-tools",
+        "side": "backend",
+        "match_globs": [
+          "src/**/*.ts",
+          "config/**/*.json",
+          "tests/**/*.ts"
+        ],
+        "commands": [
+          "node --test --test-name-pattern=<target> tests/guchen-hub.test.ts"
+        ]
+      }
+    ]
+  },
+  "release_verify": {
+    "commands": [
+      "npm run check:isolated"
+    ],
+    "require_i18n_review": false,
+    "require_code_review": true,
+    "require_clean_worktrees": true,
+    "require_explicit_approval": true
+  },
+  "safety_rules": {
+    "max_builds_per_iter": 1,
+    "reuse_data_volume": false,
+    "protected_branches": [
+      "main"
+    ],
+    "forbidden_commands": [
+      "git push"
+    ],
+    "scoped_lint_only": false
+  }
+}
