@@ -172,6 +172,11 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
       });
       addColumns(db, 'audit_log', { detail_json: 'TEXT' });
       addColumns(db, 'dreaming_runs', { snapshot_json: 'TEXT' });
+      addColumns(db, 'memory_rules', {
+        scope: "TEXT NOT NULL DEFAULT 'global' CHECK(scope IN ('global','project'))", project_name: 'TEXT',
+        roles_json: "TEXT NOT NULL DEFAULT '[]'", path_globs_json: "TEXT NOT NULL DEFAULT '[]'",
+        priority: 'INTEGER NOT NULL DEFAULT 100', hit_count: 'INTEGER NOT NULL DEFAULT 0', last_hit_at: 'INTEGER'
+      });
       const legacy = db.prepare('SELECT id,event_key,channel FROM outbox WHERE delivery_id IS NULL').all();
       if (legacy.length) {
         db.prepare('INSERT OR IGNORE INTO outbox_identity VALUES(1,?)').run(randomUUID());

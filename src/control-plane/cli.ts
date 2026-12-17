@@ -1,15 +1,15 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { retryOutbox } from '../channels/base.js';
 import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode, type WorkflowTrack } from './config.js';
 import { hasTable, openDb } from './db.js';
-import { auditDream, listRules, reviewRule, ruleStatuses } from './memory-rules.js';
+import { auditDream, listRules, pinRule, reviewRule, ruleStatuses } from './memory-rules.js';
 import { planParallelTasks, validateParallelPlan } from './parallel-plan.js';
 import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
 import { clearI18nKeys, computeDevMetrics, listLedger } from './release-ledger.js';
 import { runDream } from '../prechecks/nightly-dreaming.js';
-import { approveRelease, createWorkflow, devEvents, devStatus, devWhy, dispatchStep, fastForwardWorkflow, prepareRelease,
+import { approveRelease, buildDispatchKnowledge, createWorkflow, devEvents, devStatus, devWhy, dispatchStep, fastForwardWorkflow, prepareRelease,
   reconcileDispatch, settleDispatch, waiveWorkflow, workerSteps } from './dev-flow.js';
 
 const string = { type: 'string' } as const;
@@ -19,7 +19,7 @@ const devOptions = {
   'dev-create': { title: string, repo: string, 'base-branch': string, baseline: string, scene: string,
     'dont-do': string, 'skip-research': flag, 'exempt-review': flag, 'require-verify': flag,
     track: string, project: string, 'source-branch': string, 'require-approval': flag },
-  'dev-dispatch': { step: string, spec: string, 'spec-file': string, size: string, worktree: string,
+  'dev-dispatch': { step: string, spec: string, 'spec-file': string, files: string, size: string, worktree: string,
     on: string, 'repo-selector': string, 'dry-run': flag, lane: string, wave: string, 'verify-mode': string },
   'dev-settle': { outcome: string, commit: string, verdict: string, verify: string, evidence: string, by: string, summary: string, error: string,
     'changed-files': string, 'pending-i18n': string, 'skipped-checks': string, 'data-ops': string },
@@ -37,6 +37,9 @@ const devOptions = {
 };
 type DevAction = keyof typeof devOptions;
 const dreamOptions = {
+  'memory-inject': { project: string, role: string, files: string, 'max-chars': string, 'track-hits': flag },
+  'memory-pin': { key: string, title: string, content: string, scope: string, project: string,
+    roles: string, globs: string, priority: string, by: string },
   'dream-run': { 'no-llm': flag },
   'dream-list': { status: string },
   'dream-approve': { by: string, note: string },
@@ -58,13 +61,29 @@ function runDreamCli(action: DreamAction) {
   const options: Record<string, typeof string | typeof flag> = { ...dreamOptions[action], config: string };
   const { values, positionals } = parseArgs({ args: process.argv.slice(3), allowPositionals: true, options });
   const value = (name: string) => typeof values[name] === 'string' ? values[name] : undefined;
-  const takesId = action !== 'dream-run' && action !== 'dream-list';
+  const takesId = ['dream-approve', 'dream-reject', 'dream-rollback'].includes(action);
   const id = positionals[0]?.trim() ?? '';
   if (positionals.length !== Number(takesId) || (takesId && !id)) throw Error('参数数量无效：' + action);
   const c = config(value('config'));
-  const db = openDb(c.state_db,false,action === 'dream-run',c.patrol.target_name);
+  const preview = action === 'memory-inject' && !values['track-hits'];
+  const db = preview && !existsSync(c.state_db) ? openDb(':memory:', false, false, c.patrol.target_name) :
+    openDb(c.state_db, preview, preview || action === 'dream-run', c.patrol.target_name);
   try {
     switch (action) {
+      case 'memory-inject': {
+        const budget = value('max-chars');
+        return json(buildDispatchKnowledge(c, db, { project: value('project'), role: value('role'),
+          files: csvList(value('files')), maxChars: budget === undefined ? undefined : natural(budget, '--max-chars'),
+          trackHits: values['track-hits'] === true }));
+      }
+      case 'memory-pin': {
+        const scope = value('scope'), priority = value('priority');
+        if (scope !== undefined && scope !== 'global' && scope !== 'project') throw Error('--scope 必须为 global 或 project');
+        if (priority !== undefined && !/^-?\d+$/.test(priority)) throw Error('--priority 必须为整数');
+        return json(pinRule(db, { rule_key: value('key') ?? '', title: value('title') ?? '', content: value('content') ?? '',
+          scope, project_name: value('project'), roles: csvList(value('roles')), path_globs: csvList(value('globs')),
+          priority: priority === undefined ? undefined : Number(priority), by: value('by') }));
+      }
       case 'dream-run': {
         const run = runDream(c, db);
         json(run);
@@ -132,6 +151,7 @@ async function runDevCli(action: DevAction) {
         const spec = value('spec');
         if (specFile !== undefined && spec !== undefined) throw Error('--spec 与 --spec-file 只能指定一个');
         return json(dispatchStep(db, c, id, { step, size, dryRun,
+          files: csvList(value('files')),
           laneKey: value('lane'), wave: value('wave') === undefined ? undefined : natural(value('wave')!, '--wave', 1),
           verifyMode,
           spec: specFile === undefined ? spec : readFileSync(specFile, 'utf8').replace(/^\uFEFF/, ''),
@@ -247,7 +267,10 @@ if (action === '--help' || action === '-h' || action === 'help') {
     'show-agy-auth | set-agy-auth <isolated|native>',
     'list-outbox | retry-outbox <通知ID> | replay-outbox <通知ID>',
     Object.keys(devOptions).join(' | '),
-    Object.keys(dreamOptions).join(' | ')
+    'dev-dispatch <工单ID> --step <步骤> [--files <文件1,文件2>] [--dry-run]',
+    'memory-inject [--project <项目>] [--role <角色>] [--files <文件1,文件2>] [--max-chars <字符数>] [--track-hits]',
+    'memory-pin --key <规则键> --title <标题> --content <内容> [--scope global|project] [--project <项目>] [--roles <角色列表>] [--globs <路径列表>] [--priority <整数>] [--by <操作人>]',
+    Object.keys(dreamOptions).filter(name => name.startsWith('dream-')).join(' | ')
   ].join('\n'));
 }
 else if (action && Object.hasOwn(devOptions, action)) {

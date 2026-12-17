@@ -7,7 +7,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createChannelRegistry } from '../channels/base.js';
 import { cleanEnv, config, resolveRole, routing, type Config, type ReadOnlyEnforcement, type WorkflowTrack } from './config.js';
 import { transaction } from './db.js';
-import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
+import { contractBlock, findProjectProfile, loadProjectProfile, resolveCodingContracts, resolveIterVerification } from './project-profile.js';
+import { loadScopedKnowledge, type KnowledgeOptions } from './memory-rules.js';
 import { acquireProcessLock, ProcessLockBusyError, withProcessLock } from './process-lock.js';
 import { listLedger, markLedgerReleased, recordLedgerEntry } from './release-ledger.js';
 import { guardPath } from '../tools/build-lane-guard.js';
@@ -61,6 +62,7 @@ interface CreateOptions {
 }
 interface DispatchOptions {
   step: WorkerStep; spec?: string | undefined; size?: 'default' | 'small'; worktree?: string | undefined;
+  files?: string[] | undefined;
   on?: string | undefined; repoSelector?: string | undefined; dryRun?: boolean | undefined;
   laneKey?: string | undefined; wave?: number | undefined; verifyMode?: 'scoped' | 'full' | 'smoke' | undefined;
 }
@@ -342,7 +344,18 @@ function dependency(db: DatabaseSync, c: Config, w: Workflow, step: WorkerStep) 
   return null;
 }
 
-function taskSpec(c: Config, w: Workflow, step: WorkerStep, route: Route, body: string | undefined) {
+export function buildDispatchKnowledge(c: Config, db: DatabaseSync, options: KnowledgeOptions = {}) {
+  const maxChars = options.maxChars ?? 1600;
+  const profile = options.project ? findProjectProfile(c.root, options.project) : undefined;
+  const contracts = profile ? resolveCodingContracts(profile, options.files ?? [], options.role) : [];
+  const block = contractBlock(contracts, maxChars);
+  const remaining = maxChars - block.preamble.length - Number(Boolean(block.preamble));
+  const memory = loadScopedKnowledge(db, { ...options, maxChars: remaining });
+  return { contract_ids: block.contract_ids, rule_versions: memory.versions,
+    preamble: [block.preamble, memory.context].filter(Boolean).join('\n') };
+}
+
+function taskSpec(c: Config, w: Workflow, step: WorkerStep, route: Route, body: string | undefined, preamble: string) {
   const header = [
     `# ${w.id} · ${w.title}`,
     `轨道：${w.track === 'iter' ? '项目开发迭代工作流 (iter)' : '完整上线发布工作流 (release)'}。步骤：${step}。模式：${route.label} (${route.active_mode})。角色：${route.role}。`,
@@ -372,6 +385,7 @@ function taskSpec(c: Config, w: Workflow, step: WorkerStep, route: Route, body: 
   if (step === 'rework') header.push(`返修第 ${w.rework_count + 1}/${c.dev_flow.max_rework} 轮。审查候选：${w.candidate_sha}`);
   if (step === 'implement' || step === 'integrate' || step === 'rework') header.push('回报完整候选提交 SHA 和验证结果。');
   header.push('用本次任务及派单 ID 发出 worker_done 回执。');
+  if (preamble) header.unshift(preamble, '');
   return [...header, '', body].join('\n');
 }
 
@@ -385,7 +399,8 @@ function orcaEnvironment(c: Config, w: Workflow, previous?: Dispatch) {
   return w.orca_env ?? configured;
 }
 
-function orcaCommands(c: Config, environment: string, w: Workflow, route: Route, options: DispatchOptions, depends: string | null) {
+function orcaCommands(c: Config, environment: string, w: Workflow, route: Route, options: DispatchOptions, depends: string | null,
+  preamble: string) {
   const { step, on, repoSelector } = options;
   const worktree = options.worktree ?? (route.read_only ? `path:${w.repo_path}` : 'new-top-level');
   const creates = worktree === 'new-child' || worktree === 'new-top-level';
@@ -405,7 +420,7 @@ function orcaCommands(c: Config, environment: string, w: Workflow, route: Route,
     run: (key: string) => orcaCommand(c,environment,'run-create', ['--objective', `${w.id} · ${w.title} [${key}]`]),
     task: (run: string, key: string) => orcaCommand(c,environment,'task-create', ['--run', run, '--task-title', `${w.id} ${step} · ${w.title} [${key}]`,
       '--spec-file', '-', ...(depends ? ['--deps', JSON.stringify([depends])] : [])],
-      taskSpec(c, w, step, route, options.spec)),
+      taskSpec(c, w, step, route, options.spec, preamble)),
     worker: (run: string, task: string, requestId: string) => orcaCommand(c,environment,'worker-start', ['--run', run, '--task', task, ...placement,
       '--agent', route.agent, '--model', route.model, '--effort', route.effort, '--retry-request', requestId, '--full'])
   };
@@ -493,10 +508,13 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
     const depends = dependency(db, c, w, step);
     if (step === 'rework' && w.rework_count >= c.dev_flow.max_rework) return { w, capped: true as const };
     const route = resolveRole(c, step === 'rework' ? 'implement' : step, size);
+    const knowledge = buildDispatchKnowledge(c, db, {
+      project: w.project_name ?? undefined, role: route.role, files: options.files, trackHits: !dryRun
+    });
     const verifyMode = options.verifyMode ?? (step === 'integrate' ? 'smoke' : w.track === 'iter' ? 'scoped' : 'full');
     return { w, route, depends, environment, on: options.on, target: step === 'review' ? w.candidate_sha : null,
       wave: options.wave ?? 1, laneKey: options.laneKey, verifyMode,
-      commands: orcaCommands(c, environment, w, route, options, depends), capped: false as const };
+      knowledge, commands: orcaCommands(c, environment, w, route, options, depends, knowledge.preamble), capped: false as const };
   };
   if (dryRun) {
     const p = prepare();
@@ -506,6 +524,7 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
     const commands = [...(p.w.orca_run_id ? [] : [p.commands.run(key)]), p.commands.task(run, key),
       p.commands.worker(run, '<task-id>', '<request-id>')];
     return { dry_run: true, workflow_id: id, step, route: p.route, depends_on_task_id: p.depends, target_sha: p.target,
+      injected_knowledge: p.knowledge,
       read_only_enforcement: p.route.read_only ? 'orca_task_intent' : null,
       commands: commands.map(call => ({ ...call, command_line: '& ' + [call.executable, ...call.args]
         .map(arg => `'${arg.replaceAll("'", "''")}'`).join(' ') })) };
@@ -522,7 +541,7 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
 function launchDispatch(db: DatabaseSync, c: Config, id: string, step: WorkerStep,
   prepare: () => { w: Workflow; capped: true } | { w: Workflow; route: Route; depends: string | null; environment: string; on: string | undefined;
     target: string | null; wave: number; laneKey: string | undefined; verifyMode: string;
-    commands: ReturnType<typeof orcaCommands>; capped: false }, runner: OrcaRunner) {
+    knowledge: ReturnType<typeof buildDispatchKnowledge>; commands: ReturnType<typeof orcaCommands>; capped: false }, runner: OrcaRunner) {
   const started = transaction(db, () => {
     const p = prepare();
     const now = Date.now();
@@ -538,6 +557,7 @@ function launchDispatch(db: DatabaseSync, c: Config, id: string, step: WorkerSte
     db.prepare(`UPDATE dev_dispatches SET orca_run_id=?,orca_phase='reserved',orca_request_key=?,orca_lease_until=? WHERE id=?`)
       .run(p.w.orca_run_id, key, lease, dispatchId);
     const detail = { ...p.route, step, dispatch_id: dispatchId, depends_on_task_id: p.depends, target_sha: p.target,
+      injected_knowledge: p.knowledge,
       read_only_enforcement: p.route.read_only ? 'orca_task_intent' : null,
       orca_request_key: key, orca_env: p.environment };
     move(db, c, p.w, now, step, 'dispatched', `已进入 ${step}，派单 #${dispatchId}`, detail,

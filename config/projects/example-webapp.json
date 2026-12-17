@@ -1,6 +1,23 @@
 {
   "name": "example-webapp",
   "default_base_branch": "main",
+  "coding_contracts": [
+    {
+      "id": "frontend-accessibility",
+      "title": "前端交互可访问性",
+      "match_globs": ["frontend/src/**", "templates/*.html"],
+      "reference_files": ["AGENTS.md"],
+      "rules": ["交互控件必须可通过键盘操作，并提供可访问名称。"],
+      "priority": 120
+    },
+    {
+      "id": "backend-validation",
+      "title": "接口输入校验",
+      "match_globs": ["backend/**/*.py"],
+      "roles": ["implement", "review"],
+      "rules": ["写入前校验请求字段，测试覆盖非法输入。"]
+    }
+  ],
   "iter_verify": {
     "default_commands": [
       "git diff --check",

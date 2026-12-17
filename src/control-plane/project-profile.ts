@@ -19,9 +19,20 @@ export interface ProjectSafetyRules {
   scoped_lint_only?: boolean | undefined;
 }
 
+export interface CodingContractRule {
+  id: string;
+  title: string;
+  match_globs: string[];
+  roles?: string[];
+  reference_files?: string[];
+  rules: string[];
+  priority?: number;
+}
+
 export interface ProjectProfile {
   name: string;
   default_base_branch: string;
+  coding_contracts?: CodingContractRule[];
   iter_verify: {
     default_commands: string[];
     rules: ScopedVerifyRule[];
@@ -44,6 +55,7 @@ export interface IterVerificationPlan {
   sides: string[];
   single_side_direct_hotdeploy: boolean;
   matched_rules: string[];
+  matched_contracts: ReturnType<typeof summarizeContracts>;
   commands: string[];
   browser_checks: string[];
   forbid_screenshots: boolean;
@@ -102,6 +114,72 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(out + '$', 'i');
 }
 
+function validateContracts(raw: unknown): CodingContractRule[] {
+  if (!Array.isArray(raw)) throw Error('coding_contracts 必须为数组');
+  const ids = new Set<string>();
+  return raw.map((item, index) => {
+    const field = `coding_contracts[${index}]`;
+    if (!isRecord(item)) throw Error(`${field} 必须为对象`);
+    if (!nonemptyString(item.id) || ids.has(item.id.trim())) throw Error(`${field}.id 必须非空且唯一`);
+    ids.add(item.id.trim());
+    if (!nonemptyString(item.title)) throw Error(`${field}.title 不能为空`);
+    if (item.priority !== undefined && (typeof item.priority !== 'number' || !Number.isFinite(item.priority)))
+      throw Error(`${field}.priority 必须为有限数字`);
+    return {
+      id: item.id.trim(), title: item.title.trim(), priority: item.priority ?? 100,
+      match_globs: stringArray(item.match_globs, field + '.match_globs'),
+      roles: stringArray(item.roles === undefined ? [] : item.roles, field + '.roles', true),
+      reference_files: stringArray(item.reference_files === undefined ? [] : item.reference_files, field + '.reference_files', true),
+      rules: stringArray(item.rules, field + '.rules')
+    };
+  });
+}
+
+export function normalizeChangedFiles(files: string[]) {
+  return [...new Set(files.map(f => f.trim().replaceAll('\\', '/').replace(/^\.\//, '')).filter(Boolean))];
+}
+
+export function matchesPaths(globs: string[], files: string[]) {
+  return globs.some(glob => {
+    const matcher = globToRegExp(glob);
+    return files.some(file => matcher.test(file));
+  });
+}
+
+export function resolveCodingContracts(profile: ProjectProfile, changedFiles: string[], role?: string) {
+  const files = normalizeChangedFiles(changedFiles);
+  const matches = (profile.coding_contracts ?? []).filter(rule =>
+    (!rule.roles?.length || role !== undefined && rule.roles.includes(role)) && matchesPaths(rule.match_globs, files));
+  return sortContracts(matches);
+}
+
+export function sortContracts(contracts: CodingContractRule[]) {
+  const unique = new Map(contracts.map(contract => [contract.id, contract]));
+  return [...unique.values()].sort((a, b) => (b.priority ?? 100) - (a.priority ?? 100) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export function summarizeContracts(contracts: CodingContractRule[]) {
+  return contracts.map(({ id, title, reference_files = [], rules }) => ({ id, title, reference_files, rules }));
+}
+
+export function contractBlock(contracts: CodingContractRule[], maxChars: number) {
+  const contract_ids: string[] = [];
+  let preamble = '';
+  for (const { id, title, reference_files, rules } of summarizeContracts(contracts)) {
+    const refs = reference_files.length ? '（参考 ' + reference_files.join('、') + '）' : '';
+    const block = (preamble ? '\n' : '') + `[规范 ${id}] ${title}${refs}\n- ${rules.join('\n- ')}`;
+    if (preamble.length + block.length > maxChars) break;
+    preamble += block;
+    contract_ids.push(id);
+  }
+  return { preamble, contract_ids };
+}
+
+export function formatContractPreamble(contracts: CodingContractRule[], maxChars = 1600) {
+  return contractBlock(contracts, maxChars).preamble;
+}
+
 export function validateProjectProfile(raw: unknown, expectedName?: string): ProjectProfile {
   if (!isRecord(raw)) throw Error('项目画像必须为 JSON 对象');
   if (!nonemptyString(raw.name) || !validProjectName.test(raw.name)) throw Error('项目画像 name 无效');
@@ -156,6 +234,7 @@ export function validateProjectProfile(raw: unknown, expectedName?: string): Pro
   return {
     name: raw.name.trim(),
     default_base_branch: raw.default_base_branch.trim(),
+    ...(raw.coding_contracts === undefined ? {} : { coding_contracts: validateContracts(raw.coding_contracts) }),
     iter_verify: { default_commands: defaultCommands, rules },
     release_verify: {
       commands: releaseCommands,
@@ -174,15 +253,23 @@ export function validateProjectProfile(raw: unknown, expectedName?: string): Pro
   };
 }
 
-export function loadProjectProfile(root: string, name: string): ProjectProfile {
+export function findProjectProfile(root: string, name: string): ProjectProfile | undefined {
   if (!validProjectName.test(name)) throw Error('项目名称无效：' + name);
   const resolvedRoot = realpathSync(root);
   const localPath = join(resolvedRoot, 'config', 'projects', `${name}.local.json`);
   const publicPath = join(resolvedRoot, 'config', 'projects', `${name}.json`);
   const candidate = lstatSync(localPath, { throwIfNoEntry: false })?.isFile() ? localPath : publicPath;
-  if (!lstatSync(candidate, { throwIfNoEntry: false })?.isFile() || !isInside(resolvedRoot, realpathSync(candidate)))
+  const stat = lstatSync(candidate, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile() || !isInside(resolvedRoot, realpathSync(candidate)))
     throw Error(`缺少项目画像：config/projects/${name}.json`);
   return validateProjectProfile(JSON.parse(readFileSync(candidate, 'utf8')), name);
+}
+
+export function loadProjectProfile(root: string, name: string): ProjectProfile {
+  const profile = findProjectProfile(root, name);
+  if (!profile) throw Error(`缺少项目画像：config/projects/${name}.json`);
+  return profile;
 }
 
 export function listProjectProfiles(root: string): ProjectProfile[] {
@@ -196,8 +283,8 @@ export function listProjectProfiles(root: string): ProjectProfile[] {
   return [...names].sort().map(name => loadProjectProfile(root, name));
 }
 
-export function resolveIterVerification(profile: ProjectProfile, changedFiles: string[]): IterVerificationPlan {
-  const files = [...new Set(changedFiles.map(f => f.trim().replaceAll('\\', '/').replace(/^\.\//, '')).filter(Boolean))];
+export function resolveIterVerification(profile: ProjectProfile, changedFiles: string[], role = 'implement'): IterVerificationPlan {
+  const files = normalizeChangedFiles(changedFiles);
   if (!files.length) throw Error('changedFiles 不能为空');
 
   const commands = new Set<string>(profile.iter_verify.default_commands);
@@ -238,6 +325,7 @@ export function resolveIterVerification(profile: ProjectProfile, changedFiles: s
     sides: [...sides],
     single_side_direct_hotdeploy: singleSideDirectHotdeploy,
     matched_rules: matchedRules,
+    matched_contracts: summarizeContracts(resolveCodingContracts(profile, files, role)),
     commands: [...commands],
     browser_checks: [...browserChecks],
     forbid_screenshots: forbidScreenshots,

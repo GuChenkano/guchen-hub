@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { type Config, resolveRoutingRole, routing, type WorkflowTrack } from './config.js';
-import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
+import { findProjectProfile, loadProjectProfile, resolveCodingContracts, resolveIterVerification,
+  sortContracts, summarizeContracts } from './project-profile.js';
 
 type Task = {
   id: string; role: string; lane: string; limit: number; readOnly: boolean; rawFiles: string[];
@@ -170,12 +171,15 @@ export function planParallelTasks(config: Config, input: unknown) {
   const result = schedule(plan.tasks);
   const violations = checkWaves(plan);
   let verifyPlan: ReturnType<typeof resolveIterVerification> | undefined;
-  if (plan.track === 'iter' && plan.project) {
-    const profile = loadProjectProfile(config.root, plan.project);
-    const implFiles = [...plan.tasks.values()].filter(t => t.role === 'implement').flatMap(t => t.rawFiles);
+  const loadProfile = plan.track === 'iter' ? loadProjectProfile : findProjectProfile;
+  const profile = plan.project ? loadProfile(config.root, plan.project) : undefined;
+  const tasks = [...plan.tasks.values()];
+  const contracts = profile ? tasks.flatMap(task => resolveCodingContracts(profile, task.rawFiles, task.role)) : [];
+  if (plan.track === 'iter' && profile) {
+    const implFiles = tasks.filter(t => t.role === 'implement').flatMap(t => t.rawFiles);
     if (implFiles.length) {
       verifyPlan = resolveIterVerification(profile, implFiles);
-      const hasIntegrate = [...plan.tasks.values()].some(t => t.role === 'integrate');
+      const hasIntegrate = tasks.some(t => t.role === 'integrate');
       if (verifyPlan.single_side_direct_hotdeploy && hasIntegrate && !plan.serialReason) {
         violations.push('iter 轨纯单端改动应单泳道直通热更，无需额外拆分 integrate 波次');
       }
@@ -184,6 +188,7 @@ export function planParallelTasks(config: Config, input: unknown) {
   return {
     strategy: plan.policy?.strategy ?? 'balanced',
     ...(plan.track ? { track: plan.track } : {}),
+    ...(profile ? { matched_contracts: summarizeContracts(sortContracts(contracts)) } : {}),
     ...(verifyPlan ? { iter_verify: verifyPlan } : {}),
     ...result, violations, ok: violations.length === 0
   };

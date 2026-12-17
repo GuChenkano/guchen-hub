@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { hasTable, transaction } from './db.js';
+import { matchesPaths, normalizeChangedFiles } from './project-profile.js';
 
 export const ruleStatuses = ['draft', 'approved', 'rejected', 'superseded', 'rolled_back', 'all'] as const;
 export type RuleStatus = typeof ruleStatuses[number];
@@ -8,11 +10,14 @@ type RuleRow = {
   title: string; content: string; evidence_ids_json: string; source_refs_json: string;
   conflict_with_rule_id: number | null; draft_run_id: number; reviewed_by: string | null;
   review_note: string | null; approved_at: number | null; created_at: number; updated_at: number;
+  scope: 'global' | 'project'; project_name: string | null; roles_json: string; path_globs_json: string;
+  priority: number; hit_count: number; last_hit_at: number | null;
 };
 type Candidate = { rule_key: string; title: string; content: string; evidence_ids: string[] };
 
-function unpack({ evidence_ids_json, source_refs_json, ...row }: RuleRow) {
-  return { ...row, evidence_ids: JSON.parse(evidence_ids_json) as string[], source_refs: JSON.parse(source_refs_json) as string[] };
+function unpack({ evidence_ids_json, source_refs_json, roles_json, path_globs_json, ...row }: RuleRow) {
+  return { ...row, evidence_ids: JSON.parse(evidence_ids_json) as string[], source_refs: JSON.parse(source_refs_json) as string[],
+    roles: JSON.parse(roles_json ?? '[]') as string[], path_globs: JSON.parse(path_globs_json ?? '[]') as string[] };
 }
 
 export function listRules(db: DatabaseSync, status: RuleStatus = 'all') {
@@ -52,6 +57,63 @@ export function auditDream(db: DatabaseSync, action: string, result: number, now
   actor = 'local', detail?: object) {
   db.prepare('INSERT INTO audit_log(created_at,caller,action,result,detail_json) VALUES(?,?,?,?,?)')
     .run(now, 'memory_rule', action, result, JSON.stringify({ ...detail, actor }));
+}
+
+export interface PinRuleInput {
+  rule_key: string;
+  title: string;
+  content: string;
+  scope?: 'global' | 'project' | undefined;
+  project_name?: string | undefined;
+  roles?: string[] | undefined;
+  path_globs?: string[] | undefined;
+  priority?: number | undefined;
+  by?: string | undefined;
+}
+
+function filters(values: string[] = []) {
+  if (!Array.isArray(values) || values.some(value => typeof value !== 'string' || !value.trim()))
+    throw Error('roles 和 path_globs 必须为非空字符串组成的数组');
+  return [...new Set(values.map(value => value.trim()))];
+}
+
+export function pinRule(db: DatabaseSync, input: PinRuleInput, now = Date.now()) {
+  const actor = input.by?.trim() || 'local';
+  try {
+    const key = input.rule_key?.trim(), title = input.title?.trim(), content = input.content?.trim();
+    if (!key || !title || !content) throw Error('rule_key、title 和 content 不能为空');
+    const project = input.project_name?.trim() || null;
+    const scope = input.scope ?? (project ? 'project' : 'global');
+    if (scope !== 'global' && scope !== 'project' || (scope === 'project') !== Boolean(project))
+      throw Error('project 作用域必须指定项目，global 作用域不能指定项目');
+    const priority = input.priority ?? 100;
+    if (!Number.isSafeInteger(priority)) throw Error('priority 必须为安全整数');
+    const roles = filters(input.roles), globs = filters(input.path_globs);
+    return transaction(db, () => {
+      const latest = db.prepare('SELECT max(version) AS version FROM memory_rules WHERE rule_key=?').get(key);
+      const version = Number(latest?.version ?? 0) + 1;
+      const previous = db.prepare(`UPDATE memory_rules SET status='superseded',updated_at=?
+        WHERE rule_key=? AND status='approved' RETURNING id`).get(now, key);
+      // Keep the existing evidence and rollback checks, without advancing the nightly watermark.
+      const evidence = 'memory-pin:' + randomUUID();
+      const source = `memory-pin:${key}@v${version}`;
+      const run = db.prepare(`INSERT INTO dreaming_runs(occurrence_id,window_start,window_end,status,draft_path,created_at,completed_at)
+        VALUES(?,?,?,'completed',?,?,?)`).run(evidence, now, now, source, now, now);
+      db.prepare('INSERT INTO dreaming_evidence_seen(evidence_id,source_ref,first_run_id) VALUES(?,?,?)')
+        .run(evidence, source, run.lastInsertRowid);
+      const row = db.prepare(`INSERT INTO memory_rules(rule_key,version,status,title,content,evidence_ids_json,source_refs_json,
+        conflict_with_rule_id,draft_run_id,reviewed_by,approved_at,created_at,updated_at,scope,project_name,roles_json,path_globs_json,priority)
+        VALUES(?,?,'approved',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *`)
+        .get(key, version, title, content, JSON.stringify([evidence]), JSON.stringify([source]), previous?.id ?? null,
+          run.lastInsertRowid, actor, now, now, now, scope, project, JSON.stringify(roles), JSON.stringify(globs), priority) as unknown as RuleRow;
+      auditDream(db, 'memory-pin', row.id, now, actor, { rule_key: key, version, previous_rule_id: previous?.id ?? null,
+        scope, project_name: project, roles, path_globs: globs, priority, evidence_id: evidence });
+      return unpack(row);
+    });
+  } catch (error) {
+    auditDream(db, 'memory-pin.failed', 0, now, actor, { rule_key: input.rule_key });
+    throw error;
+  }
 }
 
 type Decision =
@@ -99,13 +161,52 @@ export function reviewRule(db: DatabaseSync, decision: Decision, by?: string, no
   }
 }
 
+export interface KnowledgeOptions {
+  project?: string | undefined;
+  role?: string | undefined;
+  files?: string[] | undefined;
+  maxChars?: number | undefined;
+  trackHits?: boolean | undefined;
+  now?: number | undefined;
+}
+
+export function loadScopedKnowledge(db: DatabaseSync, options: KnowledgeOptions = {}) {
+  if (options.trackHits && !db.isTransaction)
+    return transaction(db, () => readScopedKnowledge(db, options));
+  return readScopedKnowledge(db, options);
+}
+
+function readScopedKnowledge(db: DatabaseSync, options: KnowledgeOptions) {
+  const { project, role, files = [], maxChars = 1200, trackHits, now = Date.now() } = options;
+  if (!hasTable(db, 'memory_rules')) return { context: '', versions: [] as string[] };
+  const paths = normalizeChangedFiles(files);
+  const rules = listRules(db, 'approved').filter(rule =>
+    (rule.scope !== 'project' || rule.project_name === project) &&
+    (!rule.roles.length || role !== undefined && rule.roles.includes(role)) &&
+    (!rule.path_globs.length || matchesPaths(rule.path_globs, paths)));
+  rules.sort((a, b) => Number(Boolean(b.path_globs.length)) - Number(Boolean(a.path_globs.length)) ||
+    Number(b.scope === 'project') - Number(a.scope === 'project') ||
+    b.priority - a.priority || b.version - a.version || (a.rule_key < b.rule_key ? -1 : a.rule_key > b.rule_key ? 1 : 0));
+  const result = formatKnowledge(rules, maxChars);
+  if (trackHits && result.versions.length) {
+    const hit = db.prepare('UPDATE memory_rules SET hit_count=hit_count+1,last_hit_at=? WHERE id=?');
+    for (const row of rules.slice(0, result.versions.length)) hit.run(now, row.id);
+  }
+  return result;
+}
+
 export function loadApprovedKnowledge(db: DatabaseSync, maxChars = 1200) {
+  const rows = hasTable(db, 'memory_rules') ? db.prepare(`SELECT rule_key,version,content FROM memory_rules
+    WHERE status='approved' ORDER BY rule_key`).iterate() : [];
+  return formatKnowledge(rows, maxChars);
+}
+
+function formatKnowledge(rows: Iterable<Record<string, unknown>>, maxChars: number) {
   const versions: string[] = [];
   const lines: string[] = [];
   let remaining = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
-  if (remaining > 0 && hasTable(db, 'memory_rules')) {
-    for (const row of db.prepare(`SELECT rule_key,version,content FROM memory_rules
-      WHERE status='approved' ORDER BY rule_key`).iterate()) {
+  if (remaining > 0) {
+    for (const row of rows) {
       const ref = `${row.rule_key}@v${row.version}`;
       const prefix = (lines.length ? '\n' : '') + ref + ' ';
       if (remaining <= prefix.length) break;

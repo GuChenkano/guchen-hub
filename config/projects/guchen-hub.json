@@ -1,6 +1,23 @@
 {
   "name": "guchen-hub",
   "default_base_branch": "main",
+  "coding_contracts": [
+    {
+      "id": "control-plane",
+      "title": "控制面兼容性",
+      "match_globs": ["src/control-plane/**/*.ts"],
+      "reference_files": ["AGENTS.md"],
+      "rules": ["保留既有命令参数和返回字段，数据库升级必须兼容旧库。"],
+      "priority": 120
+    },
+    {
+      "id": "offline-tests",
+      "title": "离线测试隔离",
+      "match_globs": ["tests/**/*.ts"],
+      "roles": ["implement", "review"],
+      "rules": ["测试使用独立临时目录和模拟数据，结束后清理临时文件。"]
+    }
+  ],
   "iter_verify": {
     "default_commands": [
       "npm run typecheck",

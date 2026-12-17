@@ -23,7 +23,9 @@ export function runIsolatedCheck(root = PACKAGE_ROOT): number {
     if (listed.status !== 0) throw Error('无法枚举仓库文件：' + listed.stderr);
     for (const rel of listed.stdout.split('\0').filter(Boolean)) {
       if (rel === '.env' || rel.startsWith('.env.') && rel !== '.env.example') continue;
-      if (rel.startsWith('.scratch/') || rel.startsWith('runtime/') || rel.startsWith('node_modules/') || rel.startsWith('dist/')) continue;
+      // The tracked launcher template is required by both Windows wrapper tests.
+      if (rel.startsWith('runtime/') && rel !== 'runtime/bin/codex.cmd') continue;
+      if (rel.startsWith('.scratch/') || rel.startsWith('node_modules/') || rel.startsWith('dist/')) continue;
       const src = join(root, rel);
       if (!existsSync(src)) continue;
       const dst = join(temp, rel);
