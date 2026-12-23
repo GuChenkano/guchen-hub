@@ -56,6 +56,16 @@ function readReport(db: DatabaseSync, start: number, end: number) {
 
 type Report = ReturnType<typeof readReport>;
 
+function archiveReminder(db: DatabaseSync, end: number, days: number) {
+  // For an approved version updated_at is its latest activation, including a rollback.
+  const rules = db.prepare(`SELECT id,rule_key,version,title,last_hit_at,updated_at FROM memory_rules
+    WHERE status='approved' AND updated_at<=? AND (last_hit_at IS NULL OR last_hit_at<=?)
+    ORDER BY max(updated_at,coalesce(last_hit_at,updated_at)),rule_key`).all(end - days * day, end - days * day);
+  return { days, rules };
+}
+
+type Snapshot = Report & { archive?: ReturnType<typeof archiveReminder> };
+
 function patrolEvidence(row: Report['samples'][number]): Evidence {
   const source = 'patrol_runs#' + row.id;
   const item: Evidence = { id: source, source_ref: source, at: Number(row.sampled_at) };
@@ -134,13 +144,13 @@ function collectNotes(root: string, start: number, end: number) {
   return evidence;
 }
 
-function captureWindow(root: string, db: DatabaseSync, start: number, end: number) {
+function captureWindow(root: string, db: DatabaseSync, start: number, end: number, staleDays: number) {
   try {
     const notes = collectNotes(root, start, end);
     // Keep all report queries on one SQLite read snapshot.
     db.exec('BEGIN DEFERRED');
-    let report: Report;
-    try { report = readReport(db, start, end); }
+    let report: Snapshot;
+    try { report = { ...readReport(db, start, end), archive: archiveReminder(db, end, staleDays) }; }
     finally { db.exec('ROLLBACK'); }
     return { snapshot: JSON.stringify(report), stats: summarize(report), evidence: [...collectEvidence(report), ...notes] };
   } catch (error) { return { error }; }
@@ -214,8 +224,8 @@ function publishDraft(root: string, db: DatabaseSync, run: DreamRun) {
   const runs = db.prepare(`SELECT window_start,window_end,snapshot_json FROM dreaming_runs
     WHERE draft_path=? AND (status='completed' OR id=?)
     ORDER BY window_end,id`).all(run.draft_path, run.id);
-  const reports = runs.map(row => row.snapshot_json === null ?
-    readReport(db, Number(row.window_start), Number(row.window_end)) : JSON.parse(String(row.snapshot_json)) as Report);
+  const reports: Snapshot[] = runs.map(row => row.snapshot_json === null ?
+    readReport(db, Number(row.window_start), Number(row.window_end)) : JSON.parse(String(row.snapshot_json)));
   const start = runs.reduce((min, row) => Math.min(min, Number(row.window_start)), run.window_start);
   const end = Number(runs.at(-1)!.window_end);
   const samples = new Map<unknown, Report['samples'][number]>();
@@ -259,6 +269,16 @@ function publishDraft(root: string, db: DatabaseSync, run: DreamRun) {
     if (row.status === 'draft') lines.push(`- 审批 \`npm run cli -- dream-approve ${row.id}\` 或 \`npm run cli -- dream-reject ${row.id}\``);
     lines.push('');
   }
+  const archive = reports.at(-1)?.archive;
+  if (archive) {
+    lines.push(`## 归档提醒（连续 ${archive.days} 天未命中）`, '');
+    if (!archive.rules.length) lines.push('暂无需要复核的规则。');
+    for (const rule of archive.rules) {
+      const recentHit = rule.last_hit_at !== null && Number(rule.last_hit_at) >= Number(rule.updated_at);
+      const since = recentHit ? '最后命中 ' + iso(Number(rule.last_hit_at)) : '生效 ' + iso(Number(rule.updated_at));
+      lines.push(`- ${rule.rule_key}@v${rule.version}（ID ${rule.id}，${since}）${rule.title}，请人工复核是否归档。`);
+    }
+  }
   const path = join(root, run.draft_path), tmp = path + '.' + randomUUID() + '.tmp';
   mkdirSync(dirname(path), { recursive: true });
   try {
@@ -268,7 +288,9 @@ function publishDraft(root: string, db: DatabaseSync, run: DreamRun) {
 }
 
 function executeDream(c: Config, db: DatabaseSync, occurrence: string, slot: number, now: number, actor: string,
-  onStatus?: (status: DreamRun['status']) => void) {
+  staleDays = 90, onStatus?: (status: DreamRun['status']) => void) {
+  if (!Number.isSafeInteger(staleDays) || staleDays < 1 || !Number.isSafeInteger(staleDays * day))
+    throw Error('未命中天数须为有效正整数');
   const readRun = () => db.prepare('SELECT * FROM dreaming_runs WHERE occurrence_id=?').get(occurrence) as DreamRun | undefined;
   const fail = (id: number, error: unknown) => {
     const code = (error as NodeJS.ErrnoException).code;
@@ -291,7 +313,7 @@ function executeDream(c: Config, db: DatabaseSync, occurrence: string, slot: num
     lower = Math.min(watermark === null ? slot - day : watermark - overlap, Number(gap ?? now));
   }
   const collection = row && (row.status === 'completed' || row.snapshot_json) ? { ready: row } :
-    captureWindow(c.root, db, lower, upper);
+    captureWindow(c.root, db, lower, upper, staleDays);
   const run = transaction(db, () => {
     if ('ready' in collection) {
       onStatus?.(collection.ready.status === 'completed' ? 'completed' : 'running');
@@ -337,11 +359,11 @@ function withDreamLock<T>(c: Config, run: () => T) {
   return withProcessLock(join(dir, 'dreaming.lock'), '复盘正在运行', run, 5_000);
 }
 
-export function runDream(c: Config, db: DatabaseSync, now = Date.now()) {
+export function runDream(c: Config, db: DatabaseSync, now = Date.now(), staleDays?: number) {
   const { stats_json, snapshot_json: _snapshot, ...run } = withDreamLock(c, () => {
     const pending = db.prepare(`SELECT occurrence_id FROM dreaming_runs WHERE status<>'completed' AND occurrence_id LIKE 'manual:%'
       ORDER BY id LIMIT 1`).get()?.occurrence_id;
-    return executeDream(c, db, typeof pending === 'string' ? pending : 'manual:' + randomUUID(), now, now, 'local');
+    return executeDream(c, db, typeof pending === 'string' ? pending : 'manual:' + randomUUID(), now, now, 'local', staleDays);
   });
   type Stats = ReturnType<typeof summarize> & ReturnType<typeof draftCandidates>;
   return { ...run, stats: stats_json === null ? null : JSON.parse(stats_json) as Stats };
@@ -382,7 +404,7 @@ export function runDueDream(c: Config, db: DatabaseSync, clock = Date.now) {
       return { next: following, status: 'skipped', occurrence };
     }
     let nextRun = following;
-    const run = executeDream(c, db, occurrence, window, now, timerName, status => {
+    const run = executeDream(c, db, occurrence, window, now, timerName, undefined, status => {
       nextRun = status === 'failed' ? clock() + 60_000 : status === 'running' ? now : following;
       recordTimer(db, timerName, nextRun, now, status, status === 'failed' ? 'io_error' : null, occurrence);
     });

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ROOT, cleanEnv, config } from '../dist/control-plane/config.js';
 import { openDb } from '../dist/control-plane/db.js';
 import { buildDispatchKnowledge, createWorkflow, devWhy, dispatchStep, type OrcaRunner } from '../dist/control-plane/dev-flow.js';
-import { listRules, loadApprovedKnowledge, loadScopedKnowledge, pinRule, reviewRule } from '../dist/control-plane/memory-rules.js';
+import { getRule, insertDraft, listRules, loadApprovedKnowledge, loadScopedKnowledge, pinRule, reviewRule,
+  searchRules } from '../dist/control-plane/memory-rules.js';
+import { runDream } from '../dist/prechecks/nightly-dreaming.js';
 import { formatContractPreamble, loadProjectProfile, resolveCodingContracts, resolveIterVerification,
   validateProjectProfile } from '../dist/control-plane/project-profile.js';
 
@@ -229,5 +231,146 @@ test('P1 dev-dispatch 预演和真实派单复用同一注入块，事件留痕�
     assert.equal(preview.commands.find(command => command.args[1] === 'task-create').stdin, prompt);
     assert.deepEqual(devWhy(db, workflow.id).find(event => event.kind === 'dispatched').detail.injected_knowledge, injected);
     assert.equal(listRules(db)[0].hit_count, 1);
+  } finally { db.close(); }
+});
+
+test('P2 检索按字面量匹配代码、中英混排、三元组和短词，按作用域过滤后限量', t => {
+  const db = memory(t);
+  const options = { project, role: 'implement', files };
+  const input = { ...rule, title: '后台入口', content: '保存前校验 check_input 和 node:sqlite，界面有 a"b、50% 和 AI。' };
+  const global = pinRule(db, { ...input, priority: 999 });
+  const local = pinRule(db, { ...input, rule_key: 'front-end', project_name: project, roles: ['implement'],
+    path_globs: ['frontend/**'], priority: -1 });
+  pinRule(db, { ...input, rule_key: 'hidden', project_name: 'other', path_globs: ['frontend/**'] });
+  for (const query of ['CHECK_input', 'node:sqlite', '保存前', '口', 'AI', '后台', '校验check_input', 'a"b', '%', '前校验 AI'])
+    assert.deepEqual(searchRules(db, query, options).map(row => row.id), [local.id, global.id], query);
+  for (const query of ['无关 OR 保存前', '" OR *', 'NEAR(保存前)', '保存前%', "' OR 1=1 --", 'check%input'])
+    assert.deepEqual(searchRules(db, query, options), []);
+  for (const change of [{ role: 'review' }, { files: [] }, { project: 'unknown' }])
+    assert.deepEqual(searchRules(db, '保存前', { ...options, ...change, limit: 1 }).map(row => row.id), [global.id]);
+  assert.deepEqual(searchRules(db, 'front-end'), []);
+  assert.equal(searchRules(db, '保存前', { ...options, limit: 1 })[0].id, local.id);
+  assert.ok(listRules(db).every(row => row.hit_count === 0 && row.last_hit_at === null));
+  for (const query of ['', ' ', '\0', 'a'.repeat(513)]) assert.throws(() => searchRules(db, query));
+  for (const limit of [0, 1.5, 101]) assert.throws(() => searchRules(db, '后台', { limit }));
+});
+
+test('P2 只读旧库回退，首次写打开回填 FTS5，重开和增量改删保持索引一致', t => {
+  const { c } = fixture(t);
+  const db = openDb(c.state_db);
+  try {
+    pinRule(db, rule, 1);
+    db.exec('DROP TRIGGER memory_fts_insert; DROP TRIGGER memory_fts_delete; DROP TRIGGER memory_fts_update;' +
+      'DROP TABLE memory_rules_fts; ALTER TABLE memory_rules DROP COLUMN last_invalidated_at');
+  } finally { db.close(); }
+  for (const readOnly of [true, false, false, true]) {
+    const reopened = openDb(c.state_db, readOnly);
+    try {
+      assert.equal(searchRules(reopened, '保存前')[0].rule_key, 'core');
+      assert.equal(getRule(reopened, { ruleKey: 'core' }).last_invalidated_at, null);
+      if (!readOnly) {
+        assert.equal(reopened.prepare("SELECT count(*) AS n FROM memory_rules_fts WHERE memory_rules_fts MATCH '保存前'").get().n, 1);
+        reopened.exec("INSERT INTO memory_rules_fts(memory_rules_fts,rank) VALUES('integrity-check',1)");
+      }
+    } finally { reopened.close(); }
+  }
+  const writer = openDb(c.state_db);
+  try {
+    writer.exec("UPDATE memory_rules SET content='重新建立索引'");
+    assert.deepEqual(searchRules(writer, '保存前'), []);
+    assert.equal(searchRules(writer, '建立索引').length, 1);
+    writer.exec('DELETE FROM memory_rules');
+    writer.exec("INSERT INTO memory_rules_fts(memory_rules_fts,rank) VALUES('integrity-check',1)");
+  } finally { writer.close(); }
+});
+
+test('P2 CLI 搜索只返回目录，查阅明确区分有效版和历史，软失效可审计、可回滚', t => {
+  const { c, cli, invoke } = fixture(t);
+  assert.deepEqual(cli('memory-search', '保存前'), []);
+  assert.equal(existsSync(c.state_db), false);
+  const pin = ['memory-pin', '--key', 'core', '--title', rule.title, '--content'];
+  const first = cli(...pin, '历史规则');
+  const second = cli(...pin, '保存前' + '长正文'.repeat(500));
+  assert.deepEqual(cli('memory-search', '--query', '保存前', '--limit', '1'),
+    [{ id: second.id, rule_key: 'core', version: 2, title: rule.title, status: 'approved' }]);
+  assert.deepEqual(cli('memory-get', '--key', 'core'), second);
+  assert.equal(cli('memory-get', '--key', 'core', '--version', '1').content, first.content);
+  assert.equal(invoke('memory-get', '--key', 'core', '--id', String(first.id)).status, 1);
+  assert.equal(invoke('memory-search', '保存前', '--limit', '101').status, 1);
+  const invalid = cli('memory-invalidate', '--id', String(second.id), '--by', 'owner', '--note', '旧约束');
+  assert.equal(invalid.status, 'superseded');
+  assert.equal(invalid.approved_at, second.approved_at);
+  assert.ok(invalid.last_invalidated_at >= second.approved_at);
+  assert.equal(invoke('memory-invalidate', String(second.id)).status, 1);
+  assert.equal(invoke('memory-get', '--key', 'core').status, 1);
+  assert.deepEqual(cli('memory-get', '--id', String(second.id)), invalid);
+  assert.deepEqual(cli('memory-search', '保存前'), []);
+  assert.equal(cli('memory-search', '保存前', '--status', 'all')[0].id, second.id);
+  assert.deepEqual(cli('memory-inject').rule_versions, []);
+  const db = openDb(c.state_db, true);
+  try {
+    assert.deepEqual(loadApprovedKnowledge(db).versions, []);
+    const audit = db.prepare("SELECT result,detail_json FROM audit_log WHERE action='memory-invalidate'").get();
+    const detail = JSON.parse(String(audit.detail_json));
+    assert.deepEqual([audit.result, detail.actor, detail.note], [second.id, 'owner', '旧约束']);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM audit_log WHERE action='memory-invalidate.failed'").get().n, 1);
+  } finally { db.close(); }
+  cli(...pin, '第三版');
+  const restored = cli('dream-rollback', 'core', '--to-version', '2');
+  assert.deepEqual([restored.id, restored.approved_at, restored.last_invalidated_at, restored.hit_count],
+    [second.id, second.approved_at, invalid.last_invalidated_at, 0]);
+  assert.deepEqual(cli('memory-search', 'core').map(row => row.version), [2]);
+});
+
+test('P2 同内容待审和生效版本去重，新证据可复审，失效和恢复保留审批门槛', t => {
+  const db = memory(t);
+  const evidence = ['one', 'two', 'three'].map(rule_key => pinRule(db, { ...rule, rule_key }));
+  const draft = (source: typeof evidence[number], content = rule.content) =>
+    insertDraft(db, source.draft_run_id, { ...rule, content, evidence_ids: source.evidence_ids },
+      new Map([[source.evidence_ids[0], { source_ref: source.source_refs[0] }]]), 10);
+  const id = Number(draft(evidence[0]).lastInsertRowid);
+  draft(evidence[1], '其他内容');
+  assert.equal(draft(evidence[2]), undefined);
+  assert.throws(() => reviewRule(db, { action: 'invalidate', id }), /生效/);
+  reviewRule(db, { action: 'reject', id });
+  assert.equal(draft(evidence[0]), undefined);
+  const next = Number(draft(evidence[2]).lastInsertRowid);
+  reviewRule(db, { action: 'approve', id: next });
+  assert.equal(draft(evidence[1]), undefined);
+  reviewRule(db, { action: 'invalidate', id: next });
+  assert.throws(() => reviewRule(db, { action: 'approve', id: next }), /draft/);
+  db.prepare("UPDATE memory_rules SET source_refs_json='[]' WHERE id=?").run(next);
+  assert.throws(() => reviewRule(db, { action: 'rollback', ruleKey: 'core', version: 3 }), /出处/);
+  assert.throws(() => getRule(db, { ruleKey: 'core' }), /不存在/);
+});
+
+test('P2 归档提醒以实际命中或最近生效为准，默认 90 天，按次指定且不改规则', t => {
+  const { c, root, cli, invoke } = fixture(t);
+  mkdirSync(join(root, 'memory/user-notes'), { recursive: true });
+  const now = Date.now(), day = 86_400_000;
+  const db = openDb(c.state_db);
+  try {
+    const old = now - 100 * day;
+    pinRule(db, { ...rule, rule_key: 'recent' }, old);
+    loadScopedKnowledge(db, { trackHits: true, now: now - 20 * day });
+    pinRule(db, { ...rule, rule_key: 'boundary' }, now - 90 * day);
+    pinRule(db, { ...rule, rule_key: 'fresh' }, now - 90 * day + 1);
+    const removed = pinRule(db, { ...rule, rule_key: 'inactive' }, old);
+    reviewRule(db, { action: 'invalidate', id: removed.id }, 'owner', '', old + day);
+    pinRule(db, { ...rule, rule_key: 'restored' }, old);
+    pinRule(db, { ...rule, rule_key: 'restored' }, old + day);
+    reviewRule(db, { action: 'rollback', ruleKey: 'restored', version: 1 }, 'owner', '', now - day);
+    const before = listRules(db);
+    const report = (run: { draft_path: string }) => readFileSync(join(root, run.draft_path), 'utf8');
+    const normal = report(runDream(c, db, now));
+    assert.match(normal, /归档提醒.*90 天/);
+    assert.match(normal, /boundary@v1.*生效/);
+    assert.doesNotMatch(normal, /recent@|inactive@|fresh@|restored@/);
+    const custom = report(cli('dream-run', '--stale-days', '10'));
+    assert.match(custom, /归档提醒.*10 天/);
+    assert.match(custom, /recent@v1.*最后命中/);
+    assert.doesNotMatch(custom, /inactive@|restored@/);
+    assert.equal(invoke('dream-run', '--stale-days', '0').status, 1);
+    assert.deepEqual(listRules(db), before);
   } finally { db.close(); }
 });

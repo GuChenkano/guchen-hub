@@ -175,8 +175,10 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
       addColumns(db, 'memory_rules', {
         scope: "TEXT NOT NULL DEFAULT 'global' CHECK(scope IN ('global','project'))", project_name: 'TEXT',
         roles_json: "TEXT NOT NULL DEFAULT '[]'", path_globs_json: "TEXT NOT NULL DEFAULT '[]'",
-        priority: 'INTEGER NOT NULL DEFAULT 100', hit_count: 'INTEGER NOT NULL DEFAULT 0', last_hit_at: 'INTEGER'
+        priority: 'INTEGER NOT NULL DEFAULT 100', hit_count: 'INTEGER NOT NULL DEFAULT 0', last_hit_at: 'INTEGER',
+        last_invalidated_at: 'INTEGER'
       });
+      migrateMemoryIndex(db);
       const legacy = db.prepare('SELECT id,event_key,channel FROM outbox WHERE delivery_id IS NULL').all();
       if (legacy.length) {
         db.prepare('INSERT OR IGNORE INTO outbox_identity VALUES(1,?)').run(randomUUID());
@@ -200,6 +202,29 @@ export function openDb(path: string, readOnly = false, requireExisting = readOnl
     });
   } catch (error) { db.close(); throw error; }
   return db;
+}
+
+function migrateMemoryIndex(db: DatabaseSync) {
+  // If the source table was recreated, its triggers disappeared but the external index may still exist.
+  const present = db.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE
+    (type='table' AND name='memory_rules_fts') OR (type='trigger' AND tbl_name='memory_rules'
+      AND name IN ('memory_fts_insert','memory_fts_delete','memory_fts_update'))`).get();
+  if (present?.n === 4) return;
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memory_rules_fts USING fts5(
+      rule_key,title,content,content='memory_rules',content_rowid='id',tokenize='trigram');
+    CREATE TRIGGER IF NOT EXISTS memory_fts_insert AFTER INSERT ON memory_rules BEGIN
+      INSERT INTO memory_rules_fts(rowid,rule_key,title,content) VALUES(new.id,new.rule_key,new.title,new.content);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory_rules BEGIN
+      INSERT INTO memory_rules_fts(memory_rules_fts,rowid,rule_key,title,content)
+        VALUES('delete',old.id,old.rule_key,old.title,old.content);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_fts_update AFTER UPDATE OF id,rule_key,title,content ON memory_rules BEGIN
+      INSERT INTO memory_rules_fts(memory_rules_fts,rowid,rule_key,title,content)
+        VALUES('delete',old.id,old.rule_key,old.title,old.content);
+      INSERT INTO memory_rules_fts(rowid,rule_key,title,content) VALUES(new.id,new.rule_key,new.title,new.content);
+    END;
+    INSERT INTO memory_rules_fts(memory_rules_fts) VALUES('rebuild');`);
 }
 
 function migrateInbox(db: DatabaseSync) {

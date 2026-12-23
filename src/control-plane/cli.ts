@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { retryOutbox } from '../channels/base.js';
 import { cliConfig, config, publicConfig, resolveRole, routing, switchAgyAuthMode, switchRoutingMode, type WorkflowTrack } from './config.js';
 import { hasTable, openDb } from './db.js';
-import { auditDream, listRules, pinRule, reviewRule, ruleStatuses } from './memory-rules.js';
+import { auditDream, getRule, listRules, pinRule, reviewRule, ruleStatuses, searchRules } from './memory-rules.js';
 import { planParallelTasks, validateParallelPlan } from './parallel-plan.js';
 import { loadProjectProfile, resolveIterVerification } from './project-profile.js';
 import { clearI18nKeys, computeDevMetrics, listLedger } from './release-ledger.js';
@@ -37,10 +37,13 @@ const devOptions = {
 };
 type DevAction = keyof typeof devOptions;
 const dreamOptions = {
+  'memory-search': { query: string, project: string, role: string, files: string, limit: string, status: string },
+  'memory-get': { key: string, version: string, id: string },
+  'memory-invalidate': { id: string, by: string, note: string },
   'memory-inject': { project: string, role: string, files: string, 'max-chars': string, 'track-hits': flag },
   'memory-pin': { key: string, title: string, content: string, scope: string, project: string,
     roles: string, globs: string, priority: string, by: string },
-  'dream-run': { 'no-llm': flag },
+  'dream-run': { 'no-llm': flag, 'stale-days': string },
   'dream-list': { status: string },
   'dream-approve': { by: string, note: string },
   'dream-reject': { by: string, note: string },
@@ -61,15 +64,33 @@ function runDreamCli(action: DreamAction) {
   const options: Record<string, typeof string | typeof flag> = { ...dreamOptions[action], config: string };
   const { values, positionals } = parseArgs({ args: process.argv.slice(3), allowPositionals: true, options });
   const value = (name: string) => typeof values[name] === 'string' ? values[name] : undefined;
-  const takesId = ['dream-approve', 'dream-reject', 'dream-rollback'].includes(action);
+  const takesId = ['dream-approve', 'dream-reject', 'dream-rollback'].includes(action) ||
+    action === 'memory-invalidate' && value('id') === undefined || action === 'memory-search' && value('query') === undefined;
   const id = positionals[0]?.trim() ?? '';
   if (positionals.length !== Number(takesId) || (takesId && !id)) throw Error('参数数量无效：' + action);
   const c = config(value('config'));
-  const preview = action === 'memory-inject' && !values['track-hits'];
+  const preview = action === 'memory-search' || action === 'memory-get' || action === 'memory-inject' && !values['track-hits'];
   const db = preview && !existsSync(c.state_db) ? openDb(':memory:', false, false, c.patrol.target_name) :
     openDb(c.state_db, preview, preview || action === 'dream-run', c.patrol.target_name);
   try {
     switch (action) {
+      case 'memory-search': {
+        const status = ruleStatuses.find(item => item === (value('status') ?? 'approved'));
+        if (!status) throw Error('未知规则状态：' + value('status'));
+        return json(searchRules(db, value('query') ?? id, { status, limit: natural(value('limit') ?? '20', '--limit', 1),
+          project: value('project'), role: value('role'), files: csvList(value('files')) }));
+      }
+      case 'memory-get': {
+        const key = value('key')?.trim(), version = value('version'), ruleId = value('id');
+        if (ruleId !== undefined && key === undefined && version === undefined)
+          return json(getRule(db, { id: natural(ruleId, '--id', 1) }));
+        if (!key || ruleId !== undefined) throw Error('请指定 --id 或 --key [--version]');
+        return json(getRule(db, version === undefined ? { ruleKey: key } :
+          { ruleKey: key, version: natural(version, '--version', 1) }));
+      }
+      case 'memory-invalidate':
+        return json(reviewRule(db, { action: 'invalidate', id: natural(value('id') ?? id, '规则 ID', 1) },
+          value('by'), value('note')));
       case 'memory-inject': {
         const budget = value('max-chars');
         return json(buildDispatchKnowledge(c, db, { project: value('project'), role: value('role'),
@@ -85,7 +106,8 @@ function runDreamCli(action: DreamAction) {
           priority: priority === undefined ? undefined : Number(priority), by: value('by') }));
       }
       case 'dream-run': {
-        const run = runDream(c, db);
+        const days = value('stale-days');
+        const run = runDream(c, db, Date.now(), days === undefined ? undefined : natural(days, '--stale-days', 1));
         json(run);
         if (run.status === 'failed') process.exitCode = 1;
         return;
@@ -268,6 +290,10 @@ if (action === '--help' || action === '-h' || action === 'help') {
     'list-outbox | retry-outbox <通知ID> | replay-outbox <通知ID>',
     Object.keys(devOptions).join(' | '),
     'dev-dispatch <工单ID> --step <步骤> [--files <文件1,文件2>] [--dry-run]',
+    'memory-search --query <关键词> [--project <项目>] [--role <角色>] [--files <文件1,文件2>] [--status <状态，默认 approved>] [--limit <1-100>]',
+    'memory-get --key <规则键> [--version <版本>] | memory-get --id <规则ID>',
+    'memory-invalidate --id <现役规则ID> [--by <操作人>] [--note <原因>]',
+    'dream-run [--no-llm] [--stale-days <未命中归档提醒天数，默认 90>]',
     'memory-inject [--project <项目>] [--role <角色>] [--files <文件1,文件2>] [--max-chars <字符数>] [--track-hits]',
     'memory-pin --key <规则键> --title <标题> --content <内容> [--scope global|project] [--project <项目>] [--roles <角色列表>] [--globs <路径列表>] [--priority <整数>] [--by <操作人>]',
     Object.keys(dreamOptions).filter(name => name.startsWith('dream-')).join(' | ')
