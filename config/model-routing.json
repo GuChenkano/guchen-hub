@@ -68,21 +68,21 @@
       "roles": {
         "research": {
           "agent": "codex",
-          "model": "gpt-6.2-sol",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "background": {
           "agent": "codex",
-          "model": "gpt-6.2-sol",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "implement": {
           "agent": "codex",
-          "model": "gpt-6.2-sol",
+          "model": "gpt-6.3-astra",
           "effort": {
             "default": "high",
             "small": "medium"
@@ -91,13 +91,13 @@
         },
         "integrate": {
           "agent": "codex",
-          "model": "gpt-6.2-sol",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "lane": "foreground"
         },
         "review": {
           "agent": "codex",
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "lane": "foreground",
           "read_only": true
@@ -105,13 +105,13 @@
       },
       "lanes": {
         "foreground": {
-          "model": "gpt-6.2-sol"
+          "model": "gpt-6.3-astra"
         },
         "background": {
-          "model": "gpt-6.2-sol"
+          "model": "gpt-6.3-astra"
         },
         "agy": {
-          "model": "Gemini 4 Neon (High)"
+          "model": "gpt-6.3-astra"
         }
       }
     },
@@ -120,21 +120,21 @@
       "roles": {
         "research": {
           "agent": "codex",
-          "model": "gpt-6.3-astra",
+          "model": "gpt-6.3-astra-fast",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "background": {
           "agent": "codex",
-          "model": "gpt-6.3-astra",
+          "model": "gpt-6.3-astra-fast",
           "effort": "high",
           "lane": "background",
           "read_only": true
         },
         "implement": {
           "agent": "codex",
-          "model": "gpt-6.3-astra",
+          "model": "gpt-6.3-astra-fast",
           "effort": {
             "default": "high",
             "small": "medium"
@@ -143,13 +143,13 @@
         },
         "integrate": {
           "agent": "codex",
-          "model": "gpt-6.3-astra",
+          "model": "gpt-6.3-astra-fast",
           "effort": "high",
           "lane": "foreground"
         },
         "review": {
           "agent": "codex",
-          "model": "gpt-6.3-astra",
+          "model": "gpt-6.3-astra-fast",
           "effort": "xhigh",
           "lane": "foreground",
           "read_only": true
@@ -157,13 +157,13 @@
       },
       "lanes": {
         "foreground": {
-          "model": "gpt-6.3-astra"
+          "model": "gpt-6.3-astra-fast"
         },
         "background": {
-          "model": "gpt-6.3-astra"
+          "model": "gpt-6.3-astra-fast"
         },
         "agy": {
-          "model": "Gemini 4 Neon (High)"
+          "model": "gpt-6.3-astra-fast"
         }
       }
     },

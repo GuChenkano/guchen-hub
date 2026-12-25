@@ -285,19 +285,27 @@ test('CLI 确定性解析角色并保留切换模式前后的泳道约束',t=>{
   passed(cli('set-mode','normal'));
   const {lanes} = routing(c);
   const cases = [
-    {args:[],role:'research',model:'gpt-6.2-sol',effort:'high',lane:'background',read_only:true},
-    {args:[],role:'background',model:'gpt-6.2-sol',effort:'high',lane:'background',read_only:true},
-    {args:['--size','small'],role:'implement',model:'gpt-6.2-sol',effort:'medium',lane:'foreground',read_only:false},
-    {args:[],role:'review',model:'gpt-6.2-astra',effort:'xhigh',lane:'foreground',read_only:true}
+    {args:[],role:'research',effort:'high',lane:'background',read_only:true},
+    {args:[],role:'background',effort:'high',lane:'background',read_only:true},
+    {args:[],role:'implement',effort:'high',lane:'foreground',read_only:false},
+    {args:['--size','small'],role:'implement',effort:'medium',lane:'foreground',read_only:false},
+    {args:[],role:'integrate',effort:'high',lane:'foreground',read_only:false},
+    {args:[],role:'review',effort:'xhigh',lane:'foreground',read_only:true}
   ];
   const expected = cases.map(({args,...role}) => ({
-    active_mode:'normal',label:'常规模式',agent:'codex',...role,max_concurrency:lanes[role.lane]!.max_concurrency
+    active_mode:'normal',label:'常规模式',agent:'codex',model:'gpt-6.3-astra',...role,max_concurrency:lanes[role.lane]!.max_concurrency
   }));
   const readRoles = () => cases.map(({role,args}) => resolve(role,...args));
+  const laneModels = () => {
+    const {lanes} = laneRouting(c);
+    return [lanes.foreground?.model, lanes.background?.model, lanes.agy?.model];
+  };
+  assert.deepEqual(laneModels(),Array(3).fill('gpt-6.3-astra'));
   assert.deepEqual(readRoles(),expected);
   passed(cli('set-mode','sprint'));
+  assert.deepEqual(laneModels(),Array(3).fill('gpt-6.3-astra-fast'));
   assert.deepEqual(readRoles(),expected.map(role => ({
-    ...role,active_mode:'sprint',label:'速蹬模式',model:'gpt-6.3-astra'
+    ...role,active_mode:'sprint',label:'速蹬模式',model:'gpt-6.3-astra-fast'
   })));
 
   for (const args of [[],['invalid'],['review','--size','large'],['review','--size']]) {
@@ -312,6 +320,7 @@ test('agy 认证开关在 Node 和 PowerShell 中严格校验并原子保存',t=
   const json=(...args:string[])=>{const r=cli(...args);passed(r);return JSON.parse(r.stdout);};
   const hub=JSON.parse(read(p));
   const route=JSON.parse(read(c.routing_config));
+  route.active_mode='normal';
   route.root_dir=root;route.model_catalog_path=join(root,'config/model-catalog.json');
   route.lanes.agy.gemini_home=join(root,'runtime/gemini-home');
   writeFileSync(c.routing_config,JSON.stringify(route));
@@ -364,7 +373,7 @@ test('agy 认证开关在 Node 和 PowerShell 中严格校验并原子保存',t=
   assert.equal(laneRouting(config(p)).lanes.agy?.model_provider,'account');
   json('set-agy-auth','isolated');
   assert.throws(()=>laneRouting(config(p),'agy'),/agy 隔离路由/);
-  assert.equal(laneRouting(config(p),'foreground').lanes.foreground?.model,'gpt-6.2-sol');
+  assert.equal(laneRouting(config(p),'foreground').lanes.foreground?.model,'gpt-6.3-astra');
 });
 
 function devRig(t: TestContext) {
@@ -431,6 +440,7 @@ function devRig(t: TestContext) {
 
 test('Opus 5.5 将实施和返修派给 Antigravity 并保留只读 Codex 角色',t=>{
   const f=devRig(t);
+  f.json('set-mode','normal');
   assert.equal(f.json('show-routing').active_mode,'normal');
   assert.equal(f.json('set-mode','opus5.5').label,'Opus 5.5 模式');
   for(const mode of ['isolated','native']) {
@@ -466,7 +476,7 @@ test('Opus 5.5 将实施和返修派给 Antigravity 并保留只读 Codex 角色
   assert.deepEqual([review.agent,review.model,review.effort,review.read_only],['codex','gpt-6.2-astra','xhigh',true]);
   f.settle(review.dispatch_id,'--verdict','rejected','--summary','返修夹具');
   check('rework','small','medium');
-  for(const [mode,model] of [['sprint','gpt-6.3-astra'],['normal','gpt-6.2-sol']]) {
+  for(const [mode,model] of [['sprint','gpt-6.3-astra-fast'],['normal','gpt-6.3-astra']]) {
     assert.equal(f.json('set-mode',mode!).active_mode,mode);
     const route=f.json('resolve-role','implement');
     assert.deepEqual([route.agent,route.model,route.lane],['codex',model,'foreground']);
@@ -542,7 +552,7 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
   const preview = f.json('dev-dispatch', w.id, '--step', 'research', '--spec-file', spec, '--dry-run');
   assert.deepEqual(preview.commands.map((call: {args: string[]}) => call.args[1]), ['run-create', 'task-create', 'worker-start']);
   assert.match(preview.commands[1].stdin, /W1.*[\s\S]*个人内部工具[\s\S]*禁止发布[\s\S]*查找最小改动/);
-  assert.match(preview.commands[2].command_line, /'--model' 'gpt-6\.3-astra' '--effort' 'high'/);
+  assert.match(preview.commands[2].command_line, /'--model' 'gpt-6\.3-astra-fast' '--effort' 'high'/);
   assert.equal(preview.route.read_only, true);
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM dev_dispatches').get()?.n, 0);
   assert.equal(devWhy(f.db, w.id).length, 1);
@@ -552,17 +562,17 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
   f.settle(research.dispatch_id, '--summary', '调研完成');
   const sha = f.candidate();
   const impl = f.start('implement', w.id, { size: 'small' });
-  assert.deepEqual([impl.active_mode, impl.model, impl.effort], ['sprint', 'gpt-6.3-astra', 'medium']);
+  assert.deepEqual([impl.active_mode, impl.model, impl.effort], ['sprint', 'gpt-6.3-astra-fast', 'medium']);
   assert.throws(() => f.settle(impl.dispatch_id), /候选 SHA/);
   f.settle(impl.dispatch_id, '--commit', sha, '--verify', '独立库测试通过');
   assert.equal(f.flow().verified_sha, sha);
 
   const sprint = f.json('dev-dispatch', w.id, '--step', 'review', '--dry-run');
-  assert.deepEqual([sprint.route.active_mode, sprint.route.model, sprint.route.effort], ['sprint', 'gpt-6.3-astra', 'xhigh']);
+  assert.deepEqual([sprint.route.active_mode, sprint.route.model, sprint.route.effort], ['sprint', 'gpt-6.3-astra-fast', 'xhigh']);
   assert.equal(sprint.target_sha, sha);
   passed(f.cli('set-mode', 'normal'));
   const review = f.start('review');
-  assert.deepEqual([review.active_mode, review.model, review.effort, review.read_only], ['normal', 'gpt-6.2-astra', 'xhigh', true]);
+  assert.deepEqual([review.active_mode, review.model, review.effort, review.read_only], ['normal', 'gpt-6.3-astra', 'xhigh', true]);
   const task = f.calls.at(-2)!;
   assert.deepEqual(task.args.slice(task.args.indexOf('--deps') + 1, -1), [JSON.stringify([impl.orca_task_id])]);
   assert.ok(task.stdin?.includes(`${f.baseline}..${sha}`));
@@ -572,7 +582,7 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
 
   const status = f.json('dev-status', '--json')[0];
   assert.deepEqual([status.stage, status.dispatch_id, status.candidate_sha], ['review', review.dispatch_id, sha]);
-  assert.match(f.cli('dev-status').stdout, /W1 \| review \(0\/2\) \| review\/gpt-6\.2-astra\/xhigh/);
+  assert.match(f.cli('dev-status').stdout, /W1 \| review \(0\/2\) \| review\/gpt-6\.3-astra\/xhigh/);
   f.settle(review.dispatch_id, '--verdict', 'approved');
   assert.equal(f.flow().reviewed_sha, sha);
   assert.equal(f.json('dev-ff', w.id).stage, 'done');
@@ -582,7 +592,7 @@ test('研发闭环锁定两种模式路由、原生 Orca 依赖和审查 SHA，�
 
   const why = f.json('dev-why', w.id, '--json');
   assert.deepEqual(why, devWhy(f.db, w.id));
-  assert.match(f.cli('dev-why', w.id).stdout, /review → ready_to_ff 候选审查通过 \[gpt-6\.2-astra\/xhigh/);
+  assert.match(f.cli('dev-why', w.id).stdout, /review → ready_to_ff 候选审查通过 \[gpt-6\.3-astra\/xhigh/);
   const eventOutput = f.cli('dev-events', '--workflow', w.id, '--after', String(why.at(-2).seq));
   passed(eventOutput);
   assert.deepEqual(eventOutput.stdout.trim().split('\n').map(row => JSON.parse(row)), why.slice(-1));
@@ -2742,7 +2752,7 @@ test('两个 OrcaLocal 消费进程串行查重和追加，只保留一条 JSONL
   const logs=join(root,'logs'), journal=join(logs,'outbox.jsonl');
   mkdirSync(logs);
   writeFileSync(journal,'');
-  const delivery_id='846edbd8-bef2-45d5-b061-c1e706cdbdea';
+  const delivery_id='33333333-3333-4333-8333-333333333333';
   const args=['--input-type=module','--eval',`import { OrcaLocal } from ${JSON.stringify(pathToFileURL(join(ROOT,'dist/channels/orca-local.js')).href)};
     new OrcaLocal(${JSON.stringify(root)}).deliver({id:1,delivery_id:${JSON.stringify(delivery_id)},event_key:'duplicate',message:'测试'});`];
   const first=gatedProcess(root,'after-journal-read',`

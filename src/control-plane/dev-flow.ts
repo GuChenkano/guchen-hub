@@ -62,6 +62,8 @@ interface CreateOptions {
 }
 interface DispatchOptions {
   step: WorkerStep; spec?: string | undefined; size?: 'default' | 'small'; worktree?: string | undefined;
+  // The controlled broker supplies a complete task with its own tool and receipt protocol.
+  controlledSpec?: string;
   files?: string[] | undefined;
   on?: string | undefined; repoSelector?: string | undefined; dryRun?: boolean | undefined;
   laneKey?: string | undefined; wave?: number | undefined; verifyMode?: 'scoped' | 'full' | 'smoke' | undefined;
@@ -420,7 +422,7 @@ function orcaCommands(c: Config, environment: string, w: Workflow, route: Route,
     run: (key: string) => orcaCommand(c,environment,'run-create', ['--objective', `${w.id} · ${w.title} [${key}]`]),
     task: (run: string, key: string) => orcaCommand(c,environment,'task-create', ['--run', run, '--task-title', `${w.id} ${step} · ${w.title} [${key}]`,
       '--spec-file', '-', ...(depends ? ['--deps', JSON.stringify([depends])] : [])],
-      taskSpec(c, w, step, route, options.spec, preamble)),
+      options.controlledSpec ?? taskSpec(c, w, step, route, options.spec, preamble)),
     worker: (run: string, task: string, requestId: string) => orcaCommand(c,environment,'worker-start', ['--run', run, '--task', task, ...placement,
       '--agent', route.agent, '--model', route.model, '--effort', route.effort, '--retry-request', requestId, '--full'])
   };
@@ -508,9 +510,9 @@ export function dispatchStep(db: DatabaseSync, c: Config, id: string, options: D
     const depends = dependency(db, c, w, step);
     if (step === 'rework' && w.rework_count >= c.dev_flow.max_rework) return { w, capped: true as const };
     const route = resolveRole(c, step === 'rework' ? 'implement' : step, size);
-    const knowledge = buildDispatchKnowledge(c, db, {
+    const knowledge = options.controlledSpec === undefined ? buildDispatchKnowledge(c, db, {
       project: w.project_name ?? undefined, role: route.role, files: options.files, trackHits: !dryRun
-    });
+    }) : { contract_ids: [], rule_versions: [], preamble: '' };
     const verifyMode = options.verifyMode ?? (step === 'integrate' ? 'smoke' : w.track === 'iter' ? 'scoped' : 'full');
     return { w, route, depends, environment, on: options.on, target: step === 'review' ? w.candidate_sha : null,
       wave: options.wave ?? 1, laneKey: options.laneKey, verifyMode,
@@ -671,6 +673,19 @@ function workerRequest(c: Config, environment: string, d: Dispatch, runner: Orca
   const receipt = record(lookup.receipt);
   const worker = state === 'absent' ? null : findOrcaId(receipt, 'dispatch') ?? findOrcaId(record(receipt.accepted), 'dispatch');
   return { state, receipt, worker };
+}
+
+// Locate a lost worker-start reply. Reconciliation still has to prove the Run and Task before binding it.
+export function lookupWorkerDispatch(db: DatabaseSync, c: Config, id: number, runner: OrcaRunner) {
+  const d = dispatch(db, id);
+  if (!d?.orca_request_id) return null;
+  const env = orcaEnvironment(c, workflow(db, d.workflow_id), d);
+  const { state, worker } = workerRequest(c, env, d, runner);
+  if (state === 'pending' || state === 'in_progress') throw Error('Orca 启动请求仍在处理中');
+  if (worker || !d.orca_task_id || state !== 'absent') return worker;
+  const byTask = queryOrca(c, env, runner, 'dispatch-show', ['--task', d.orca_task_id]);
+  const value = record(byTask.dispatch).id;
+  return typeof value === 'string' ? value : null;
 }
 
 function confirmNoWorker(c: Config, environment: string, d: Dispatch, run: string | null, runner: OrcaRunner) {
